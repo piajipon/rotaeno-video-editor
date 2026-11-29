@@ -1,0 +1,87 @@
+{
+  "inputFile": "",
+  "outputFile": "",
+  "logLevel": 2,
+  "videoConfig": {
+    "globalConfig": {
+      "width": 1920,
+      "height": 1080
+    },
+    "videoConfig": {
+      "scale": 0.7,
+      "a": 255,
+      "shrink": false,
+      "shrinkTime": 2,
+      "rotate": 0
+    },
+    "backgroundConfig": {
+      "color": {
+        "r": 0,
+        "g": 0,
+        "b": 0,
+        "a": 255
+      },
+      "imageEnable": true,
+      "imageAlpha": 255,
+      "fillMode": 0,
+      "filePath": "",
+      "xOffset": 0,
+      "yOffset": 0,
+      "scale": 1
+    },
+    "circleConfig": {
+      "enable": true,
+      "aboveVideo": false,
+      "radius": 500,
+      "width": 12,
+      "color": {
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 255
+      }
+    },
+    "trailConfig": {
+      "enable": true,
+      "aboveVideo": true,
+      "radius": 500,
+      "speed": 600,
+      "width": 7,
+      "color": {
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 255
+      }
+    },
+    "cutConfig": {
+      "enable": true,
+      "radius": 540
+    },
+    "audioConfig": {
+      "enable": true,
+      "rings": [
+        {
+          "radius": 700,
+          "height": 200,
+          "lowHz": 100,
+          "highHz": 2000,
+          "clockwise": true,
+          "segments": 96,
+          "startAngle": 0,
+          "rotateSpeed": 3,
+          "width": 2,
+          "fall": 2,
+          "gain": 3,
+          "display": 0,
+          "color": {
+            "r": 255,
+            "g": 90,
+            "b": 90,
+            "a": 255
+          }
+        }
+      ]
+    }
+  }
+}
