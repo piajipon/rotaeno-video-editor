@@ -1,44 +1,48 @@
 #!/bin/bash
 # Rotaeno 视频编辑器 —— macOS 编译 / 打包脚本
 #
-# 和 Windows 版的 build.bat + build.ps1 对应：一条命令完成
-#   编译 exe → 组装 .app 包 → 复制 ffmpeg → 复制使用说明 → 生成 zip
+# 一条命令完成：编译 → 组装 .app 包 → 复制 ffmpeg → 签名 → 生成 zip
 #
 # 用法（在项目目录下执行）：
-#   ./build.sh                编译 + 打包 .app + 复制 ffmpeg + 生成 zip
-#   ./build.sh --no-ffmpeg    只编译，不复制 ffmpeg（也不生成 zip）
-#   ./build.sh --no-zip       编译并组装 .app，但不生成 zip（调试时快一点）
+#   ./build.sh                    编译当前机器架构 + 打包
+#   ./build.sh --arch=both        同时编译 Apple 芯片(arm64) 和 Intel(x86_64) 两个包
+#   ./build.sh --arch=arm64       只编译 arm64（可在一台 Mac 上交叉编译另一种架构）
+#   ./build.sh --arch=x86_64      只编译 x86_64
+#   ./build.sh --no-ffmpeg        只编译，不复制 ffmpeg（也不打包）
+#   ./build.sh --no-zip           编译并组装 .app，但不生成 zip
 #
 # 依赖：
 #   - Xcode 命令行工具（clang / codesign / ditto）：xcode-select --install
 #   - Go 1.24 或更新：https://go.dev/dl/
-#   - 项目里的 darwin/ffmpeg/ 目录（已提供 ffmpeg / ffprobe）
+#   - 项目里的 darwin/ffmpeg/ 目录（也可按架构放 darwin/ffmpeg-arm64/、darwin/ffmpeg-amd64/）
 set -euo pipefail
 
-# 发布版本号，只影响 zip 的文件名
+# 版本号，只影响 zip 的文件名
 VERSION="1.0.0"
 
 APP_NAME="Rotaeno视频编辑器"
 BUNDLE_ID="piajipon.rotaeno_editer"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$ROOT/build"
-APP_DIR="$BUILD_DIR/$APP_NAME.app"
-MACOS_DIR="$APP_DIR/Contents/MacOS"
-RES_DIR="$APP_DIR/Contents/Resources"
 README_SRC="$ROOT/使用说明-macOS.txt"
 
+ARCHS=""
 NO_FFMPEG=0
 NO_ZIP=0
+
 for arg in "$@"; do
     case "$arg" in
+        --arch=both)        ARCHS="amd64 arm64" ;;
+        --arch=arm64)       ARCHS="arm64" ;;
+        --arch=x86_64|--arch=amd64) ARCHS="amd64" ;;
         --no-ffmpeg|-NoFfmpeg) NO_FFMPEG=1 ;;
         --no-zip|-NoZip)       NO_ZIP=1 ;;
         -h|--help)
-            sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
-            echo "未知参数：$arg（可用：--no-ffmpeg / --no-zip / --help）" >&2
+            echo "未知参数：${arg}（可用：--arch=both / --arch=arm64 / --arch=x86_64 / --no-ffmpeg / --no-zip / --help）" >&2
             exit 1
             ;;
     esac
@@ -65,30 +69,67 @@ if ! command -v clang >/dev/null 2>&1; then
     exit 1
 fi
 echo "Xcode 命令行工具: $(xcode-select -p)"
-echo "编译目标架构: $(go env GOARCH)（在 Apple 芯片上是 arm64，在 Intel 上是 amd64）"
 
-# ---------------------------------------------------------------- 编译
-step "正在编译…"
-mkdir -p "$MACOS_DIR" "$RES_DIR"
+# 没有指定架构时用当前机器的架构
+if [ -z "$ARCHS" ]; then
+    ARCHS="$(go env GOARCH)"
+fi
 
-# 先清掉上一次的产物，但保留用户可能自己放进去的文件（例如 font.ttf）
-rm -f "$MACOS_DIR/$APP_NAME"
-rm -rf "$MACOS_DIR/ffmpeg"
+# Go 的架构名 -> 人类可读的名字
+arch_label() {
+    case "$1" in
+        arm64) echo "arm64" ;;
+        amd64) echo "x86_64" ;;
+        *) echo "$1" ;;
+    esac
+}
 
-# 整个包一起编译（不能用 go build 逐个列文件，那样会忽略 //go:build 平台约束）。
-# macOS 上不需要 -H=windowsgui，那是 Windows 隐藏控制台窗口用的。
-(
-    cd "$ROOT"
-    CGO_ENABLED=1 go build -trimpath -ldflags '-s -w' -o "$MACOS_DIR/$APP_NAME" .
-)
-chmod +x "$MACOS_DIR/$APP_NAME"
-echo "编译完成: $MACOS_DIR/$APP_NAME"
+# 选择这个架构要打包的 ffmpeg 目录：
+# 优先 darwin/ffmpeg-<arch>/（专门放的该架构二进制），否则退回 darwin/ffmpeg/
+ffmpeg_dir_for() {
+    if [ -d "$ROOT/darwin/ffmpeg-$1" ]; then
+        echo "$ROOT/darwin/ffmpeg-$1"
+    else
+        echo "$ROOT/darwin/ffmpeg"
+    fi
+}
 
-# ---------------------------------------------------------------- 组装 .app
-step "正在组装 .app 包"
+# 读取一个 Mach-O 可执行文件支持的架构（用 lipo，其次用 file）
+binary_archs() {
+    if command -v lipo >/dev/null 2>&1; then
+        lipo -archs "$1" 2>/dev/null && return
+    fi
+    file -b "$1"
+}
 
-# Info.plist：macOS 靠它识别这是一个应用（双击启动、菜单栏名字都由它决定）
-cat > "$APP_DIR/Contents/Info.plist" <<PLIST
+# ---------------------------------------------------------------- 按架构编译
+# build_arch <arch>：编译 + 组装该架构的 .app，成功时输出 app 目录路径
+build_arch() {
+    local arch="$1"
+    local label
+    label="$(arch_label "$arch")"
+    local stage="$BUILD_DIR/macos-$arch"
+    local app_dir="$stage/$APP_NAME.app"
+    local macos_dir="$app_dir/Contents/MacOS"
+
+    step "编译 ${label}（GOARCH=${arch}）"
+    mkdir -p "$macos_dir" "$app_dir/Contents/Resources"
+    # 先清掉上一次的产物，但保留用户可能自己放进去的文件（例如 font.ttf）
+    rm -f "$macos_dir/$APP_NAME"
+    rm -rf "$macos_dir/ffmpeg"
+
+    # 整个包一起编译（不能把 .go 文件逐个列出来，那样会忽略 //go:build 平台约束）。
+    # macOS 上不需要 -H=windowsgui，那是 Windows 隐藏控制台窗口用的。
+    (
+        cd "$ROOT"
+        CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" \
+            go build -trimpath -ldflags '-s -w' -o "$macos_dir/$APP_NAME" .
+    )
+    chmod +x "$macos_dir/$APP_NAME"
+    echo "编译完成: $macos_dir/$APP_NAME"
+
+    step "组装 $label 的 .app 包"
+    cat > "$app_dir/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -116,77 +157,98 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-echo "已写入 Info.plist"
 
-# ---------------------------------------------------------------- 复制 ffmpeg
-if [ "$NO_FFMPEG" -eq 0 ]; then
-    step "复制 ffmpeg"
-    FFMPEG_SRC="$ROOT/darwin/ffmpeg"
-    if [ ! -d "$FFMPEG_SRC" ]; then
-        echo "错误：找不到 $FFMPEG_SRC，请把 macOS 版 ffmpeg/ffprobe 放进 darwin/ffmpeg/" >&2
-        exit 1
-    fi
-    # ffmpeg 放在 .app 包内的 Contents/MacOS/ffmpeg/ 下：
-    # 程序会先找可执行文件同级的 ffmpeg 目录，这样整个 .app 可以整体拷来拷去。
-    mkdir -p "$MACOS_DIR/ffmpeg"
-    for tool in ffmpeg ffprobe; do
-        if [ ! -f "$FFMPEG_SRC/$tool" ]; then
-            echo "错误：缺少 darwin/ffmpeg/$tool" >&2
+    if [ "$NO_FFMPEG" -eq 0 ]; then
+        local ffmpeg_src
+        ffmpeg_src="$(ffmpeg_dir_for "$arch")"
+        if [ ! -d "$ffmpeg_src" ]; then
+            echo "错误：找不到 ${ffmpeg_src}，请把 macOS 版 ffmpeg/ffprobe 放进去" >&2
             exit 1
         fi
-        cp -f "$FFMPEG_SRC/$tool" "$MACOS_DIR/ffmpeg/$tool"
-        chmod +x "$MACOS_DIR/ffmpeg/$tool"
-    done
+        mkdir -p "$macos_dir/ffmpeg"
+        local tool
+        for tool in ffmpeg ffprobe; do
+            if [ ! -f "$ffmpeg_src/$tool" ]; then
+                echo "错误：缺少 $ffmpeg_src/$tool" >&2
+                exit 1
+            fi
+            cp -f "$ffmpeg_src/$tool" "$macos_dir/ffmpeg/$tool"
+            chmod +x "$macos_dir/ffmpeg/$tool"
+        done
+        echo "ffmpeg : $("$macos_dir/ffmpeg/ffmpeg" -version 2>&1 | head -1)"
+        echo "ffprobe: $("$macos_dir/ffmpeg/ffprobe" -version 2>&1 | head -1)"
+        echo "架构   : $(binary_archs "$macos_dir/ffmpeg/ffmpeg")"
 
-    # 校验这两个二进制能跑（顺带确认架构匹配：arm64 的机器上跑不了 x86_64 的 ffmpeg，
-    # 除非装了 Rosetta，所以这里直接把版本打印出来，编译时就能发现问题）
-    echo "ffmpeg : $("$MACOS_DIR/ffmpeg/ffmpeg" -version 2>&1 | head -1)"
-    echo "ffprobe: $("$MACOS_DIR/ffmpeg/ffprobe" -version 2>&1 | head -1)"
-    echo "架构   : $(file -b "$MACOS_DIR/ffmpeg/ffmpeg" | tr -s ' ')"
-fi
+        # ffmpeg 的架构和 .app 不一致时提醒（x86_64 的 ffmpeg 在 Apple 芯片上要靠 Rosetta 才能跑）。
+        # 注意 Mach-O 里叫 x86_64，Go 里叫 amd64，比较前要先换算成同一个名字。
+        local ffmpeg_archs
+        local want_arch
+        ffmpeg_archs="$(binary_archs "$macos_dir/ffmpeg/ffmpeg")"
+        want_arch="$(arch_label "$arch")"
+        case "$ffmpeg_archs" in
+            *"$want_arch"*) ;;
+            *)
+                echo "警告：包内 ffmpeg 的架构（${ffmpeg_archs}）与程序架构（${want_arch}）不一致。" >&2
+                echo "      Apple 芯片上会提示安装 Rosetta 才能转码；想彻底原生，请把 ${want_arch} 版的" >&2
+                echo "      ffmpeg/ffprobe 放到 darwin/ffmpeg-$arch/ 目录后重新编译。" >&2
+                ;;
+        esac
+    fi
 
-# ---------------------------------------------------------------- 使用说明
-# （使用说明在打包时统一放进 zip 的根目录，这里不动 .app 内部）
+    # 没有开发者证书也能跑：用 ad-hoc 签名（--sign -）。
+    # 不签名的话，从网上下载的包解开后会被 Gatekeeper 直接拦下。
+    step "签名 ${label}（ad-hoc）"
+    if command -v codesign >/dev/null 2>&1; then
+        codesign --force --deep --sign - "$app_dir" 2>&1 | sed 's/^/    /' || {
+            echo "警告：签名失败，程序仍然可以运行，但首次打开可能需要右键→打开。" >&2
+        }
+        echo "已签名"
+    else
+        echo "跳过：这台机器没有 codesign"
+    fi
 
-# ---------------------------------------------------------------- 签名
-# 没有开发者证书也能跑：用 ad-hoc 签名（--sign -）。
-# 不签名的话，从网上下载的包解开后会被 Gatekeeper 直接拦下（提示“已损坏”）。
-step "正在签名（ad-hoc）"
-if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "$APP_DIR" 2>&1 | sed 's/^/    /' || {
-        echo "警告：签名失败，程序仍然可以运行，但首次打开可能需要右键→打开。" >&2
-    }
-    echo "已签名"
-else
-    echo "跳过：这台机器没有 codesign"
-fi
+    echo "$app_dir"
+}
 
+# ---------------------------------------------------------------- 主流程
+APP_DIRS=""
+for arch in $ARCHS; do
+    APP_DIRS="$APP_DIRS $(build_arch "$arch")"
+done
+
+step "打包完成"
 echo ""
-echo "应用包: $APP_DIR"
+for arch in $ARCHS; do
+    label="$(arch_label "$arch")"
+    echo "应用包（${label}）: $BUILD_DIR/macos-$arch/$APP_NAME.app"
+done
+echo ""
 echo "运行方式："
-echo "  1) 双击 build/$APP_NAME.app"
-echo "  2) 或者在终端执行：open \"$APP_DIR\""
-echo "  3) 想看日志输出可以直接跑二进制：\"$MACOS_DIR/$APP_NAME\""
+echo "  1) 双击对应的 .app"
+echo "  2) 或者在终端执行：open \"$BUILD_DIR/macos-$ARCHS/$APP_NAME.app\""
+echo "  3) 想看日志输出可以直接跑二进制：\"$BUILD_DIR/macos-$ARCHS/$APP_NAME.app/Contents/MacOS/$APP_NAME\""
 
 # ---------------------------------------------------------------- 打包 zip
 if [ "$NO_FFMPEG" -eq 0 ] && [ "$NO_ZIP" -eq 0 ]; then
     step "正在打包 zip"
-    # 用 ditto 而不是 zip：它能正确保留 .app 的目录结构、权限和扩展属性
-    STAGE_DIR="$BUILD_DIR/$APP_NAME-macOS"
-    rm -rf "$STAGE_DIR"
-    mkdir -p "$STAGE_DIR"
-    cp -R "$APP_DIR" "$STAGE_DIR/"
-    if [ -f "$README_SRC" ]; then
-        cp -f "$README_SRC" "$STAGE_DIR/使用说明.txt"
-    fi
+    for arch in $ARCHS; do
+        label="$(arch_label "$arch")"
+        stage_app="$BUILD_DIR/macos-$arch/$APP_NAME.app"
+        stage_dir="$BUILD_DIR/dist-$arch"
+        rm -rf "$stage_dir"
+        mkdir -p "$stage_dir"
+        cp -R "$stage_app" "$stage_dir/"
+        if [ -f "$README_SRC" ]; then
+            cp -f "$README_SRC" "$stage_dir/使用说明.txt"
+        fi
 
-    ZIP_PATH="$BUILD_DIR/$APP_NAME-macOS-v$VERSION.zip"
-    rm -f "$ZIP_PATH"
-    ditto -c -k --sequesterRsrc --keepParent "$STAGE_DIR" "$ZIP_PATH"
-    rm -rf "$STAGE_DIR"
-
-    ZIP_SIZE="$(du -h "$ZIP_PATH" | cut -f1)"
+        zip_path="$BUILD_DIR/$APP_NAME-macOS-$label-v$VERSION.zip"
+        rm -f "$zip_path"
+        # 用 ditto 而不是 zip：它能正确保留 .app 的目录结构、权限和扩展属性
+        ditto -c -k --sequesterRsrc --keepParent "$stage_dir" "$zip_path"
+        rm -rf "$stage_dir"
+        echo "压缩包（${label}）: ${zip_path}（$(du -h "$zip_path" | cut -f1)）"
+    done
     echo ""
-    echo "压缩包: $ZIP_PATH（$ZIP_SIZE）"
     echo "发布包内结构：$APP_NAME.app + 使用说明.txt"
 fi

@@ -1,0 +1,68 @@
+name: 构建 macOS 发布包
+
+# 为什么 macOS 包不用 Gitee Go：
+#   Gitee Go 的托管构建机只有 Linux 容器（CentOS / Ubuntu），没有 macOS 机器；
+#   而本项目用的 GUI 框架 Fyne 依赖 cgo + macOS SDK + OpenGL，
+#   没法在 Linux 上交叉编译出 macOS 可执行文件。
+#   所以 macOS 包放在 GitHub Actions 的 macOS 机器上编译（对公开仓库免费），
+#   把 Gitee 仓库镜像一份到 GitHub 即可自动出包。
+#
+# 只用一台 macOS 机器、一条命令出两个包：
+#   macOS 的系统 SDK 同时包含 arm64 和 x86_64，Go 交叉编译没问题，
+#   build.sh --arch=both 会分别编译并各打一个 zip。
+#   这样就不依赖“某台特定架构的 runner”（那种写法容易碰到
+#   The configuration 'macos-14-arm64-us-default' is not supported 之类的报错）。
+
+on:
+  push:
+    branches:
+      - master
+  # 也可以在网页上手动点 “Run workflow”
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    # macos-latest 是 GitHub 保证长期可用的通用标签，
+    # 具体是 Intel 还是 Apple 芯片都不影响（--arch=both 两种都会编）。
+    runs-on: macos-latest
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      # 先编 x86_64 再编 arm64（build.sh --arch=both 的顺序）。
+      # 万一某个架构编不出来，另一个的 zip 已经躺在 build/ 里了，
+      # 下面的上传步骤仍然会把它传上去，不至于一个包都没有。
+      - name: 编译并打包（x86_64 + arm64）
+        id: build
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          go version
+          # git 在 Windows 上提交时可能丢可执行位，这里补一下
+          chmod +x build.sh
+          ./build.sh --arch=both
+          ls -lh build/*.zip
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rotaeno-macOS
+          path: build/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      # 上面的编译用了 continue-on-error，这里把失败状态还原，
+      # 保证“有包上传但编译其实失败了”不会伪装成绿色通过。
+      - name: 编译失败则标记任务失败
+        if: steps.build.outcome == 'failure'
+        run: |
+          echo "编译失败，详情见上一步日志（可能是某个架构没编出来）。" >&2
+          exit 1

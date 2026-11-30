@@ -1,0 +1,19 @@
+# 统一换行符，避免 Windows 上提交、macOS/Linux 上拉取时出问题。
+#
+# 最关键的一条是 *.sh：shell 脚本必须是 LF，否则在 macOS 上执行会报
+#   ./build.sh: /bin/bash^M: bad interpreter: No such file or directory
+* text=auto eol=lf
+
+# Windows 下的脚本用 CRLF 更稳妥（cmd.exe 对纯 LF 的 .bat 兼容性不一）
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制文件不要做任何换行符转换
+*.exe binary
+*.mp4 binary
+*.jpg binary
+*.png binary
+*.ttf binary
+*.ttc binary
+*.otf binary
+darwin/ffmpeg/* binary

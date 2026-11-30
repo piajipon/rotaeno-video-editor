@@ -65,6 +65,11 @@ func waitReading(t *testing.T, m *RotaenoVideoManager) {
 // loadTestVideo 加载测试视频并返回管理器
 func loadTestVideo(t *testing.T, name string) *RotaenoVideoManager {
 	t.Helper()
+	// 测试用的录屏体积很大（几百 MB），没有随仓库分发。
+	// 缺文件时直接跳过，保证在干净的 clone 上跑 go test 不会一片红。
+	if _, err := os.Stat(name); err != nil {
+		t.Skipf("缺少测试视频 %s（需要手动放到项目目录后才会执行）", name)
+	}
 	newLog := NewLog(filepath.Join(testOutDir(), "test.log"), DEBUG)
 	cfg := defaultVideoConfig()
 	normalizeVideoConfig(&cfg)

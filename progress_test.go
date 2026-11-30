@@ -9,6 +9,7 @@ package main
 // 这里检查进度在解析过程中确实出现过中间值。
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -16,6 +17,10 @@ import (
 
 // TestReadingProgressAdvances 采样解析进度，要求出现过多次中间值而不是 0 → 100%
 func TestReadingProgressAdvances(t *testing.T) {
+	// 测试用的录屏不随仓库分发，缺文件时直接跳过
+	if _, err := os.Stat("Stargazer.mp4"); err != nil {
+		t.Skip("缺少 Stargazer.mp4（需要手动放到项目目录后才会执行）")
+	}
 	newLog := NewLog(filepath.Join(testOutDir(), "test.log"), INFO)
 	cfg := defaultVideoConfig()
 	normalizeVideoConfig(&cfg)

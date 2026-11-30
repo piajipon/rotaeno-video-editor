@@ -1,0 +1,113 @@
+version: '1.0'
+# 流水线唯一标识：同仓库内唯一，只能用小写字母、数字、中划线、下划线
+name: build-windows
+# 流水线名称：显示在 Gitee Go 页面上
+displayName: 构建 Windows 发布包
+
+# 触发方式：向 master 分支 push 时自动执行
+triggers:
+  trigger: auto
+  push:
+    branches:
+      # precise 是“精确匹配分支名”
+      precise:
+        - master
+
+# 注意结构：每个阶段的 name / displayName / strategy / trigger / steps
+# 都直接挂在列表项下，不要再套一层 stage:。
+stages:
+  - name: build
+    displayName: 编译与打包
+    strategy: naturally
+    trigger: auto
+    steps:
+      # Gitee Go 的托管构建机是 Linux 容器（没有 Windows / macOS 机器）。
+      # 这里的做法是交叉编译：用 mingw 提供 Windows 版的 C 编译器，
+      # 让 Go 在 Linux 上直接产出 Windows 的 exe（Fyne 依赖 cgo，所以必须装 mingw）。
+      - step: build@gcc
+        name: build_windows_zip
+        displayName: 交叉编译 Windows 版并打包
+        gccVersion: '10.3'
+        # 构建产物暂存，供下游“上传制品”使用
+        artifacts:
+          - name: WINDOWS_ZIP
+            path:
+              - ./dist
+        commands: |
+          set -e
+
+          APP="Rotaeno视频编辑器"
+          VERSION="1.0.0"
+          GO_VERSION="1.24.0"
+
+          echo "==> 安装 Go ${GO_VERSION}（固定版本，避免机器上自带的旧 Go 干扰）"
+          wget -q "https://mirrors.aliyun.com/golang/go${GO_VERSION}.linux-amd64.tar.gz" -O /tmp/go.tgz \
+            || wget -q "https://golang.google.cn/dl/go${GO_VERSION}.linux-amd64.tar.gz" -O /tmp/go.tgz
+          rm -rf /usr/local/go
+          tar -C /usr/local -xzf /tmp/go.tgz
+          export PATH="/usr/local/go/bin:$PATH"
+          go version
+
+          echo "==> 安装 mingw（交叉编译 Windows 需要它提供 C 编译器）"
+          if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq gcc-mingw-w64-x86-64 || {
+              echo "错误：安装 mingw 失败，无法交叉编译 Windows 版。" >&2
+              exit 1
+            }
+          fi
+          x86_64-w64-mingw32-gcc --version | head -1
+
+          echo "==> 编译 exe"
+          export GOPROXY="https://goproxy.cn,direct"
+          export GOFLAGS="-mod=mod"
+          export CGO_ENABLED=1
+          export GOOS=windows
+          export GOARCH=amd64
+          export CC=x86_64-w64-mingw32-gcc
+          mkdir -p "dist/${APP}/ffmpeg"
+          go build -trimpath -ldflags '-H=windowsgui -s -w' -o "dist/${APP}/${APP}.exe" .
+          ls -lh "dist/${APP}/${APP}.exe"
+
+          echo "==> 组装发布包（exe + 配置 + 使用说明 + ffmpeg）"
+          cp config.json "dist/${APP}/config.json"
+          cp 使用说明.txt "dist/${APP}/使用说明.txt"
+          cp windows/ffmpeg/ffmpeg.exe "dist/${APP}/ffmpeg/ffmpeg.exe"
+          cp windows/ffmpeg/ffprobe.exe "dist/${APP}/ffmpeg/ffprobe.exe"
+
+          echo "==> 打包 zip"
+          # 确保有压缩工具（不同构建机镜像不一定预装）
+          command -v 7z >/dev/null 2>&1 || command -v zip >/dev/null 2>&1 || apt-get install -y -qq zip
+          cd dist
+          ZIP="${APP}-v${VERSION}-windows-x64.zip"
+          if command -v 7z >/dev/null 2>&1; then
+            # 7z 会把中文文件名写成 UTF-8 并打上标记，Windows 资源管理器解压不会乱码
+            7z a -tzip -mx=5 "$ZIP" "$APP" >/dev/null
+          else
+            LANG=C.UTF-8 zip -r -q "$ZIP" "$APP"
+          fi
+          ls -lh "$ZIP"
+          echo "==> 完成：$(pwd)/$ZIP"
+
+      # 把 zip 上传到 Gitee 的制品库，之后可以在网页上下载。
+      # 注意 dependsOn 不能省：同阶段的任务默认是**并行**的，
+      # 不加这条“上传制品”会和上面的编译同时启动，然后报
+      #   Error: don't find artifact 'WINDOWS_ZIP', upload fail!
+      - step: publish@general_artifacts
+        name: publish_windows
+        displayName: 上传制品
+        dependsOn: build_windows_zip
+        # 上游构建任务里声明的产物名
+        dependArtifact: WINDOWS_ZIP
+        artifactRepository: default
+        artifactName: windows
+
+      # 如果想让每次构建自动创建 Gitee 发行版（带 Tag v1.0.0.x），
+      # 把下面 6 行的注释去掉即可。注意每次 push 都会生成一个新版本号。
+      # - step: publish@release_artifacts
+      #   name: publish_windows_release
+      #   displayName: 发布
+      #   dependArtifact: windows
+      #   artifactRepository: release
+      #   version: '1.0.0.0'
+      #   autoIncrement: true

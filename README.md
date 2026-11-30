@@ -257,9 +257,12 @@ Fyne 自带字体（Inter / Noto Sans / DejaVu）**没有任何中文字形**，
 | `log.go` | 日志（UTF-8 带 BOM，记事本直接可读） |
 | `tips.go` | 左下角的娱乐性提示 |
 | `build.bat` / `build.ps1` | Windows：编译 + 打包 zip |
-| `build.sh` | macOS：编译 + 组装 `.app` + 签名 + 打包 zip |
+| `build.sh` | macOS：编译 + 组装 `.app` + 签名 + 打包 zip（支持 `--arch=both`） |
 | `使用说明.txt` / `使用说明-macOS.txt` | 随发布包发给最终用户的说明 |
 | `编译说明-macOS.md` | macOS 编译、运行、依赖与排错 |
+| `编译说明-流水线.md` | Gitee Go / GitHub Actions 自动构建与发布说明 |
+| `.workflow/build-windows.yml` | Gitee Go 流水线：交叉编译 Windows 包并上传制品 |
+| `.github/workflows/build-macos.yml` | GitHub Actions：分别编译 macOS arm64 / x86_64 包 |
 | `*_test.go` | 开发期测试（渲染出图、面板截图、短片段输出、界面构建、字体抽取） |
 
 ---
@@ -370,13 +373,30 @@ build.bat -NoFfmpeg     REM 只编译 exe
 
 ```bash
 chmod +x build.sh
-./build.sh
+./build.sh --arch=both     # 同时出 Apple 芯片(arm64) 和 Intel(x86_64) 两个包
 ```
 
-需要 Xcode 命令行工具（`xcode-select --install`）+ Go 1.24+。产物是
-`build/Rotaeno视频编辑器.app` 和 `build/Rotaeno视频编辑器-macOS-v1.0.0.zip`。
+需要 Xcode 命令行工具（`xcode-select --install`）+ Go 1.24+。产物：
 
-### 8.3 构建方式的两个注意点
+```
+build/macos-arm64/Rotaeno视频编辑器.app
+build/Rotaeno视频编辑器-macOS-arm64-v1.0.0.zip
+build/Rotaeno视频编辑器-macOS-x86_64-v1.0.0.zip
+```
+
+### 8.3 自动构建（CI）
+
+| 平台 | 在哪构建 | 配置文件 |
+| --- | --- | --- |
+| Windows | Gitee Go（Linux 构建机 + mingw 交叉编译） | `.workflow/build-windows.yml` |
+| macOS ×2 | GitHub Actions（macOS 构建机） | `.github/workflows/build-macos.yml` |
+
+推送到 `master` 自动触发。**为什么 macOS 不在 Gitee Go 上构建**：Gitee Go 只有 Linux
+构建机，而 Fyne 依赖 cgo + macOS SDK，无法在 Linux 上交叉编译出 macOS 程序。
+具体步骤（Gitee 网页上怎么开通、怎么下载产物）见
+**[编译说明-流水线.md](编译说明-流水线.md)**。
+
+### 8.4 构建方式的两个注意点
 
 * **必须用 `go build .`（编译整个包）**，不能把 `.go` 文件一个个列在命令行上——
   逐个列文件时 Go 会忽略 `//go:build` 约束，三个 `platform_*.go` 里的同名函数会冲突。
@@ -385,7 +405,7 @@ chmod +x build.sh
   `build.bat` 则相反，必须是**纯 ASCII**：cmd.exe 在 `chcp 65001` 下解析批处理会丢字节，
   只要 .bat 里出现中文，后面的命令就会被拆碎执行。
 
-### 8.4 关于 ffmpeg
+### 8.5 关于 ffmpeg
 
 程序需要完整版 ffmpeg（仓库里 `windows\ffmpeg\`、`darwin\ffmpeg\` 各放了一份）。
 它必须支持：

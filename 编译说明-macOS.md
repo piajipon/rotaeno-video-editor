@@ -37,35 +37,41 @@ go version           # 应该输出 go1.24.x darwin/arm64 之类
 ## 2. 编译
 
 ```bash
-cd rotaeno_video_editer_new
+cd rotaeno-video-editor
 chmod +x build.sh      # 如果是从 Windows 拷过来的压缩包，需要补上可执行权限
-./build.sh
+./build.sh             # 编译当前机器架构并打包
 ```
 
-脚本做的事和 Windows 版 `build.bat` 一致：
+脚本做的事：
 
 1. 检查 `go`、`xcode-select`、`clang`；
-2. `CGO_ENABLED=1 go build -trimpath -ldflags '-s -w'` 编译出可执行文件；
-3. 组装成 `Rotaeno视频编辑器.app`（写 `Info.plist`，把 ffmpeg 放进
-   `Contents/MacOS/ffmpeg/`）；
+2. `CGO_ENABLED=1 GOOS=darwin GOARCH=<架构> go build -trimpath -ldflags '-s -w'` 编译出可执行文件；
+3. 组装成 `Rotaeno视频编辑器.app`（写 `Info.plist`，把 ffmpeg 放进 `Contents/MacOS/ffmpeg/`）；
 4. 用 ad-hoc 签名（`codesign --sign -`），避免 Gatekeeper 直接拦下；
 5. 用 `ditto` 打包成 zip。
 
 可选参数：
 
 ```bash
-./build.sh --no-ffmpeg    # 只编译，不复制 ffmpeg、不打包
-./build.sh --no-zip       # 编译并组装 .app，但不生成 zip（调试时快一点）
-./build.sh --help         # 查看用法
+./build.sh --arch=both     # 同时出 arm64 和 x86_64 两个包（在任一 Mac 上都能交叉编译另一种架构）
+./build.sh --arch=arm64    # 只出 Apple 芯片版
+./build.sh --arch=x86_64   # 只出 Intel 版
+./build.sh --no-ffmpeg     # 只编译，不复制 ffmpeg、不打包
+./build.sh --no-zip        # 编译并组装 .app，但不生成 zip（调试时快一点）
+./build.sh --help          # 查看用法
 ```
 
 产物：
 
 ```
 build/
-├── Rotaeno视频编辑器.app                       ← 可以直接双击运行
-└── Rotaeno视频编辑器-macOS-v1.0.0.zip          ← 发给别人的发布包
+├── macos-arm64/Rotaeno视频编辑器.app
+├── macos-amd64/Rotaeno视频编辑器.app
+├── Rotaeno视频编辑器-macOS-arm64-v1.0.0.zip     ← 发给 Apple 芯片用户
+└── Rotaeno视频编辑器-macOS-x86_64-v1.0.0.zip    ← 发给 Intel 用户
 ```
+
+（不加 `--arch` 时只出当前机器架构那一个。）
 
 `.app` 内部结构：
 
@@ -86,15 +92,16 @@ Rotaeno视频编辑器.app/
 ### 3.1 正常情况
 
 ```bash
-open build/Rotaeno视频编辑器.app
+open build/macos-arm64/Rotaeno视频编辑器.app      # Apple 芯片
+open build/macos-amd64/Rotaeno视频编辑器.app      # Intel
 ```
 
-或者在访达里双击 `build/Rotaeno视频编辑器.app`。
+也可以在访达里双击对应目录下的 `.app`。
 
 ### 3.2 想看日志 / 排查启动问题
 
 ```bash
-build/Rotaeno视频编辑器.app/Contents/MacOS/Rotaeno视频编辑器
+build/macos-arm64/Rotaeno视频编辑器.app/Contents/MacOS/Rotaeno视频编辑器
 ```
 
 这样能直接在终端里看到输出；启动失败时程序也会弹一个系统对话框，
@@ -110,7 +117,7 @@ build/Rotaeno视频编辑器.app/Contents/MacOS/Rotaeno视频编辑器
 * 想一次性去掉隔离标记，终端执行：
 
   ```bash
-  xattr -dr com.apple.quarantine "build/Rotaeno视频编辑器.app"
+  xattr -dr com.apple.quarantine "build/macos-arm64/Rotaeno视频编辑器.app"
   ```
 
 这不是程序有问题，而是没有 Apple 开发者账号做正式签名（公证 notarization）。
@@ -143,27 +150,20 @@ build/Rotaeno视频编辑器.app/Contents/MacOS/Rotaeno视频编辑器
 
 ### 4.1 ffmpeg 的架构问题
 
-`darwin/ffmpeg/` 里那两个二进制是**固定架构**的。用 `file` 看一眼：
+`darwin/ffmpeg/` 里现成的那两个二进制是 **x86_64**（Intel）的。`build.sh` 会检查它们的架构，
+和 `.app` 不一致时打印警告。三种处理方式：
 
-```bash
-file darwin/ffmpeg/ffmpeg
-# 输出里会写 Mach-O 64-bit executable arm64 或 x86_64
-```
+1. **不管它**：Apple 芯片上第一次转码时 macOS 会提示安装 Rosetta 2
+   （`softwareupdate --install-rosetta`），装完就能用，只是速度略慢；
+2. **放一份原生 arm64 的**：把 arm64 版的 `ffmpeg` / `ffprobe` 放到 `darwin/ffmpeg-arm64/`，
+   `build.sh` 会自动优先使用它（Intel 版同理放 `darwin/ffmpeg-amd64/`）；
+3. **合成通用二进制**：把两份 ffmpeg 用 `lipo` 合并后放进 `darwin/ffmpeg/`，
+   这样两个包都能用同一份：
 
-* 如果拿到的是 x86_64 版，在 Apple 芯片上运行需要 Rosetta 2
-  （`softwareupdate --install-rosetta`），否则会直接崩溃；
-* 要同时支持两种机器，最省事的做法是编译两个 `.app`（分别在两种架构的机器上编译），
-  或者用 `lipo` 把两个二进制合成通用版本：
-
-  ```bash
-  # 分别编译出两个 app 后
-  lipo -create \
-      build-apple/Rotaeno视频编辑器.app/Contents/MacOS/Rotaeno视频编辑器 \
-      build-intel/Rotaeno视频编辑器.app/Contents/MacOS/Rotaeno视频编辑器 \
-      -output Rotaeno视频编辑器.app/Contents/MacOS/Rotaeno视频编辑器
-  ```
-
-  注意程序本体和 ffmpeg **要各自做 lipo**（ffmpeg 需要自己编两份或找通用版）。
+   ```bash
+   lipo -create ffmpeg-x86_64 ffmpeg-arm64 -output darwin/ffmpeg/ffmpeg
+   lipo -create ffprobe-x86_64 ffprobe-arm64 -output darwin/ffmpeg/ffprobe
+   ```
 
 ---
 
@@ -172,13 +172,18 @@ file darwin/ffmpeg/ffmpeg
 | 项目 | Windows | macOS |
 | --- | --- | --- |
 | 编译脚本 | `build.bat`（纯 ASCII 启动器）+ `build.ps1` | `build.sh` |
-| 产物 | `build\windows\Rotaeno视频编辑器\*.exe` + zip | `build/Rotaeno视频编辑器.app` + zip |
+| 产物 | `build\windows\Rotaeno视频编辑器\*.exe` + zip | `build/macos-<架构>/Rotaeno视频编辑器.app` + zip |
+| 自动构建 | Gitee Go（Linux 交叉编译） | GitHub Actions（macOS 机器） |
 | 隐藏子进程窗口 | `SysProcAttr{HideWindow: true}` | 不需要（`platform_darwin.go` 里是空实现） |
 | 启动失败提示 | `MessageBoxW`（user32.dll） | `osascript -e 'display dialog …'` |
 | 配置文件位置 | exe 旁边的 `config.json` | `~/Library/Application Support/…/config.json` |
 | 中文字体来源 | `C:\Windows\Fonts`（等线 / 黑体 / 微软雅黑 …） | `/System/Library/Fonts`（苹方 / 宋体 …，均为 `.ttc`） |
 | ffmpeg 存放 | `ffmpeg\ffmpeg.exe` | `.app/Contents/MacOS/ffmpeg/ffmpeg` |
 | 签名 / 拦截 | SmartScreen（“已保护你的电脑”） | Gatekeeper（“无法验证开发者”） |
+
+> 自动化编译（Gitee Go / GitHub Actions）的说明见 [编译说明-流水线.md](编译说明-流水线.md)。
+> 简单说：Windows 包能在 Gitee Go 的 Linux 机器上交叉编译；
+> macOS 包必须在 macOS 机器上编译，所以 Gitee Go 做不了，改用 GitHub Actions。
 
 ---
 
