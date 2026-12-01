@@ -34,6 +34,70 @@ import (
 	"time"
 )
 
+// ffmpegSupportsHDR 记录随包的 ffmpeg 是否支持 HDR 转换要用的 zscale / tonemap 滤镜。
+// 由 checkTools 在启动时探测一次；不支持时就退回不转换（日志里会说一声）。
+var ffmpegSupportsHDR bool
+
+// buildHDRFilter 生成把 HDR 画面还原成 SDR 的滤镜串，返回空串表示不转换。
+//
+// 用的是一条常见的 ffmpeg 色调映射链：
+//
+//	zscale(PQ/HLG → 线性，峰值按 npl) → 转 bt709 原色 → tonemap 压缩动态范围
+//	→ 转回 bt709 + 8bit
+//
+// npl（峰值亮度）决定整体亮度：取视频内容的实际峰值时，画面和色块都是正常亮度；
+// 取值偏大会整体发暗（HDR 视频里色块读不出角度就是这个原因）。
+func buildHDRFilter(cfg VideoConfig, meta videoMeta) string {
+	detected := meta.HDRTransfer != ""
+	if !detected && !cfg.HDRToSDR {
+		return ""
+	}
+	if !ffmpegSupportsHDR {
+		return ""
+	}
+	// 能识别出 HDR 类型时按 mp4 里的数据针对性还原：峰值用内容峰值，不做额外压缩
+	peak := cfg.HDRPeak
+	algorithm := ""
+	desat := 0.0
+	if detected {
+		if meta.HDRPeak > 0 {
+			peak = meta.HDRPeak
+		}
+	} else if cfg.HDRAlgorithm >= 0 && cfg.HDRAlgorithm < len(hdrAlgorithmFilters) {
+		algorithm = hdrAlgorithmFilters[cfg.HDRAlgorithm]
+		desat = cfg.HDRDesat
+	}
+	if peak <= 0 {
+		peak = 203
+	}
+	// 识别不到类型时（元数据缺失或写成 SDR），按 PQ + bt2020 强行解释——
+	// 用户既然勾了这个开关，就说明他知道这是 HDR 素材
+	input := ""
+	if !detected {
+		input = "tin=smpte2084:pin=bt2020:"
+	}
+	filter := fmt.Sprintf("zscale=%st=linear:npl=%g,format=gbrpf32le,zscale=p=bt709", input, peak)
+	if algorithm != "" {
+		filter += fmt.Sprintf(",tonemap=tonemap=%s:desat=%g", algorithm, desat)
+	}
+	return filter + ",zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+}
+
+// ReadingVideo 返回当前是否有视频正在解析
+func (m *RotaenoVideoManager) ReadingVideo() bool {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	return m.readingVideo
+}
+
+// HDRInfo 返回当前视频的 HDR 信息：
+// 识别到的传输函数（空字符串表示不是 HDR）和内容峰值亮度（nits，0 表示没读到元数据）
+func (m *RotaenoVideoManager) HDRInfo() (string, float64) {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	return m.meta.HDRTransfer, m.meta.HDRPeak
+}
+
 // 判定“这一帧画面在旋转中”的角度阈值
 const degreeEpsilon = 1e-5
 
@@ -51,6 +115,11 @@ type videoMeta struct {
 	// 容器里明确写出的帧数（nb_frames），拿不到时为 0。
 	// FrameCount 在拿不到 nb_frames 时会用「时长 × 帧率」估算，所以需要单独记一份。
 	NbFrames int
+	// HDR 相关：从 mp4 里读到的色彩信息。
+	// HDRTransfer 非空（PQ 或 HLG）表示这是一个能识别出来的 HDR 视频；
+	// HDRPeak 是内容的峰值亮度（nits），用来做针对性还原。
+	HDRTransfer string
+	HDRPeak     float64
 }
 
 // VideoReadingInfo 是视频解析进度信息
@@ -255,6 +324,14 @@ func checkTools() ([]string, error) {
 		firstLine := strings.SplitN(strings.TrimSpace(string(output)), "\n", 2)[0]
 		versions = append(versions, fmt.Sprintf("%s | %s | %s", name, firstLine, path))
 	}
+	// 顺便确认这份 ffmpeg 带不带 HDR 还原要用的 zscale / tonemap 滤镜（只查一次）
+	filters := exec.Command(toolPath("ffmpeg"), "-hide_banner", "-filters")
+	hideCommandWindow(filters)
+	if output, err := filters.Output(); err == nil {
+		text := string(output)
+		ffmpegSupportsHDR = strings.Contains(text, " zscale ") && strings.Contains(text, " tonemap ")
+	}
+	versions = append(versions, fmt.Sprintf("hdr filters | zscale+tonemap=%v", ffmpegSupportsHDR))
 	return versions, nil
 }
 
@@ -307,6 +384,13 @@ func probeVideo(path string) (videoMeta, error) {
 			AvgFrameRate string `json:"avg_frame_rate"`
 			RFrameRate   string `json:"r_frame_rate"`
 			Duration     string `json:"duration"`
+			// HDR 判断要靠传输函数（PQ/HLG），峰值亮度看内容亮度元数据
+			ColorTransfer string `json:"color_transfer"`
+			SideDataList  []struct {
+				SideDataType string `json:"side_data_type"`
+				MaxContent   int    `json:"max_content"`
+				MaxLuminance string `json:"max_luminance"`
+			} `json:"side_data_list"`
 		} `json:"streams"`
 		Format struct {
 			Duration string `json:"duration"`
@@ -322,14 +406,35 @@ func probeVideo(path string) (videoMeta, error) {
 			if meta.Width == 0 {
 				meta.Width = stream.Width
 				meta.Height = stream.Height
-				meta.FPS = parseFrameRate(stream.AvgFrameRate)
+				meta.FPS = parseRational(stream.AvgFrameRate)
 				if meta.FPS <= 0 {
-					meta.FPS = parseFrameRate(stream.RFrameRate)
+					meta.FPS = parseRational(stream.RFrameRate)
 				}
 				if count, err := strconv.Atoi(stream.NbFrames); err == nil && count > 0 {
 					meta.FrameCount = count
 					// 记下容器里明确给出的帧数：读取时间戳时用它校验 packet 数量和帧数是否一致
 					meta.NbFrames = count
+				}
+				// HDR：PQ(smpte2084) / HLG(arib-std-b67) 都是 HDR 传输函数
+				if stream.ColorTransfer == "smpte2084" || stream.ColorTransfer == "arib-std-b67" {
+					meta.HDRTransfer = stream.ColorTransfer
+				}
+				// 峰值亮度优先用「内容亮度」MaxCLL（视频实际用到的最亮值），
+				// 没有这个元数据时再退回「母版最大亮度」（那是显示器能力，不是内容亮度，
+				// 拿它当 npl 会让整个画面明显偏暗）
+				for _, side := range stream.SideDataList {
+					if side.MaxContent > 0 {
+						meta.HDRPeak = float64(side.MaxContent)
+						break
+					}
+				}
+				if meta.HDRPeak <= 0 {
+					for _, side := range stream.SideDataList {
+						if value := parseRational(side.MaxLuminance); value > 0 {
+							meta.HDRPeak = value
+							break
+						}
+					}
 				}
 				if duration, err := strconv.ParseFloat(stream.Duration, 64); err == nil {
 					meta.Duration = duration
@@ -359,8 +464,8 @@ func probeVideo(path string) (videoMeta, error) {
 	return meta, nil
 }
 
-// parseFrameRate 解析 "60/1" 形式的帧率
-func parseFrameRate(text string) float64 {
+// parseRational 解析 ffprobe 里 "60/1"、"10000000/10000" 这类分数形式的数值
+func parseRational(text string) float64 {
 	parts := strings.Split(text, "/")
 	if len(parts) != 2 {
 		value, err := strconv.ParseFloat(text, 64)
@@ -386,7 +491,20 @@ func (m *RotaenoVideoManager) InitVideo(filePath string) error {
 		m.mutex.Unlock()
 		return errors.New("已有视频在解析")
 	}
+	// 探测是同步的，大文件要几百毫秒，这期间状态循环还在按 150ms 跑。
+	// 所以必须先把上一轮的进度和“解析完成”标记一起清掉：否则循环会看到上一轮残留的
+	// timesDone/degreesDone/audioDone 全是 true，误判成“这一轮已经解析完”，
+	// 把 readingVideo 置回 false —— 界面上“旋转原视频”和 HDR 设置就不会被禁用，
+	// 而且之后没有任何地方会把它置回 true。
 	m.readingVideo = true
+	m.readFrame = 0
+	m.currentFrame = 0
+	m.startFrame = -1
+	m.endFrame = -1
+	m.failStatus = ""
+	m.timesDone = false
+	m.degreesDone = false
+	m.audioDone = false
 	m.mutex.Unlock()
 
 	meta, err := probeVideo(filePath)
@@ -409,15 +527,8 @@ func (m *RotaenoVideoManager) InitVideo(filePath string) error {
 	m.audioValues = nil
 	m.audioValueFrames = 0
 	m.audioMaxEnergy = 0
-	m.readFrame = 0
-	m.currentFrame = 0
-	m.startFrame = -1
-	m.endFrame = -1
-	m.failStatus = ""
 	// 没有音轨时直接当成音频已解析完，避免进度一直卡在 0
 	m.audioDone = !meta.HasAudio
-	m.timesDone = false
-	m.degreesDone = false
 	m.readingTime = true
 	m.readingDegree = true
 	m.readingAudio = meta.HasAudio
@@ -475,13 +586,20 @@ func (m *RotaenoVideoManager) readDegrees() {
 	const cornerSize = 10
 	// 只把四个角的 10x10 区域裁出来拼成一张 20x20 的小图，大幅减少传输的数据量。
 	// 配置了旋转时先把整帧转过来再裁角，这样读到的色块就是“旋转后画面”的四个角。
+	// HDR 还原必须排在裁角前面：色块读的就是还原之后的亮度。
 	// 注意：这里必须把滤镜的输出显式 -map 出来，否则 ffmpeg 会直接输出原始画面。
 	m.mutex.Lock()
-	rotate := m.config.VideoConfig.Rotate
+	steps := make([]string, 0, 2)
+	if hdr := buildHDRFilter(m.config.VideoConfig, m.meta); hdr != "" {
+		steps = append(steps, hdr)
+	}
+	if rotate := rotateFilter(m.config.VideoConfig.Rotate); rotate != "" {
+		steps = append(steps, rotate)
+	}
 	m.mutex.Unlock()
 	source := "[0:v]"
-	if rotateFilter(rotate) != "" {
-		source = "[0:v]" + rotateFilter(rotate) + ","
+	if len(steps) > 0 {
+		source = "[0:v]" + strings.Join(steps, ",") + ","
 	}
 	filter := fmt.Sprintf(
 		"%ssplit=4[c0][c1][c2][c3];"+
@@ -815,7 +933,13 @@ func (m *RotaenoVideoManager) GetImageByFrame(frame int) (*image.RGBA, error) {
 	}
 	timeText := fmt.Sprintf("%d.%06d", micro/1000000, micro%1000000)
 	path := m.filePath
-	rotate := rotateFilter(m.config.VideoConfig.Rotate)
+	steps := make([]string, 0, 2)
+	if hdr := buildHDRFilter(m.config.VideoConfig, m.meta); hdr != "" {
+		steps = append(steps, hdr)
+	}
+	if rotate := rotateFilter(m.config.VideoConfig.Rotate); rotate != "" {
+		steps = append(steps, rotate)
+	}
 	m.mutex.Unlock()
 
 	args := []string{
@@ -828,8 +952,8 @@ func (m *RotaenoVideoManager) GetImageByFrame(frame int) (*image.RGBA, error) {
 		"-an",
 		"-frames:v", "1",
 	}
-	if rotate != "" {
-		args = append(args, "-vf", rotate)
+	if len(steps) > 0 {
+		args = append(args, "-vf", strings.Join(steps, ","))
 	}
 	args = append(args, "-c:v", "png", "-f", "image2pipe", "pipe:1")
 	cmd := exec.Command(ffmpegPath(), args...)
@@ -857,9 +981,16 @@ func (m *RotaenoVideoManager) streamVideoFrames(callback func(index int, img *im
 	path := m.filePath
 	width := m.meta.Width
 	height := m.meta.Height
+	steps := make([]string, 0, 2)
+	if hdr := buildHDRFilter(m.config.VideoConfig, m.meta); hdr != "" {
+		steps = append(steps, hdr)
+	}
 	rotate := m.config.VideoConfig.Rotate
+	if filter := rotateFilter(rotate); filter != "" {
+		steps = append(steps, filter)
+	}
 	m.mutex.Unlock()
-	filter := rotateFilter(rotate)
+	filter := strings.Join(steps, ",")
 	// 旋转 90° / 270° 时画面的宽高会互换，每帧的字节数也要跟着换
 	if rotate == 90 || rotate == 270 {
 		width, height = height, width

@@ -14,12 +14,25 @@ package main
 // 实现在 platform_*.go 里。
 
 import (
+	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
 
+	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
 )
+
+// 程序图标（窗口 / 任务栏 / macOS Dock 用的都是它）。
+// 文件在仓库根目录：icon.png（608x608，由设计稿居中裁成正方形）。
+//
+//go:embed icon.png
+var iconPNG []byte
+
+// appIcon 把图标包装成 Fyne 资源
+func appIcon() fyne.Resource {
+	return fyne.NewStaticResource("icon.png", iconPNG)
+}
 
 // writeStartupFailure 把启动失败的详细信息写到程序目录，写不进去就退到用户目录。
 // 用户把这份文件发过来就能定位问题，不用教他去看日志。
@@ -66,6 +79,10 @@ func main() {
 		}
 	}()
 	a := app.NewWithID("piajipon.rotaeno_editer")
+	// 设置程序图标：Windows 的任务栏/标题栏、macOS 的 Dock 都用它。
+	// （Windows 资源管理器里 exe 文件本身的图标来自 app.rc 编译出来的
+	//   rsrc_windows_amd64.syso，那是链接期嵌进 exe 的，和这里不是一回事。）
+	a.SetIcon(appIcon())
 	w := new(RotaenoEditerWindow)
 	w.InitWindow(a, defaultConfigPath())
 }

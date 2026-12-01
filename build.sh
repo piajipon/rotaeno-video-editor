@@ -129,6 +129,10 @@ build_arch() {
     echo "编译完成: $macos_dir/$APP_NAME"
 
     step "组装 $label 的 .app 包"
+    # 应用图标：macOS 的 Dock/Finder 用的是包里的 .icns，不是程序里 SetIcon
+    if [ -f "$ROOT/icon.icns" ]; then
+        cp -f "$ROOT/icon.icns" "$app_dir/Contents/Resources/AppIcon.icns"
+    fi
     cat > "$app_dir/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -142,6 +146,8 @@ build_arch() {
     <string>$APP_NAME</string>
     <key>CFBundleIdentifier</key>
     <string>$BUNDLE_ID</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
