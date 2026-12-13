@@ -18,14 +18,24 @@
 #     打包时按目标架构自动选；旧写法 darwin/ffmpeg-arm64/ 和共用目录 darwin/ffmpeg/ 也认）
 set -euo pipefail
 
-# 版本号，只影响 zip 的文件名
-VERSION="1.0.0"
-
 APP_NAME="Rotaeno视频编辑器"
 BUNDLE_ID="piajipon.rotaeno_editer"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$ROOT/build"
 README_SRC="$ROOT/使用说明-macOS.txt"
+
+# 版本号统一写在仓库根目录的 VERSION 文件里（只改那一处），
+# Windows 的 build.ps1 和两条流水线读的也是它。版本号会进 zip 文件名和 Info.plist。
+VERSION_FILE="$ROOT/VERSION"
+if [ ! -f "$VERSION_FILE" ]; then
+    echo "错误：找不到 ${VERSION_FILE}（版本号统一写在这个文件里，例如 1.0.1）" >&2
+    exit 1
+fi
+VERSION="$(tr -d '\r\n' < "$VERSION_FILE")"
+if [ -z "$VERSION" ]; then
+    echo "错误：${VERSION_FILE} 是空的，请在里面写上版本号（例如 1.0.1）" >&2
+    exit 1
+fi
 
 ARCHS=""
 NO_FFMPEG=0

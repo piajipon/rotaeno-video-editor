@@ -37,8 +37,10 @@ stages:
           set -e
 
           APP="Rotaeno视频编辑器"
-          VERSION="1.0.0"
+          # 版本号统一从仓库根目录的 VERSION 文件读（两个平台的脚本也读同一个文件）
+          VERSION="$(tr -d '\r\n' < VERSION)"
           GO_VERSION="1.24.0"
+          echo "==> 版本号：${VERSION}"
 
           echo "==> 安装 Go ${GO_VERSION}（固定版本，避免机器上自带的旧 Go 干扰）"
           wget -q "https://mirrors.aliyun.com/golang/go${GO_VERSION}.linux-amd64.tar.gz" -O /tmp/go.tgz \
@@ -102,12 +104,14 @@ stages:
         artifactRepository: default
         artifactName: windows
 
-      # 如果想让每次构建自动创建 Gitee 发行版（带 Tag v1.0.0.x），
-      # 把下面 6 行的注释去掉即可。注意每次 push 都会生成一个新版本号。
+      # 如果想让每次构建自动创建 Gitee 发行版（带 Tag v1.0.1.x），
+      # 把下面几行的注释去掉即可。注意每次 push 都会生成一个新版本号。
+      # version 是 Gitee 插件自己的四位版本号（只影响 Tag 后缀），
+      # 和软件版本（根目录的 VERSION 文件）是两回事，发版时按需要改。
       # - step: publish@release_artifacts
       #   name: publish_windows_release
       #   displayName: 发布
       #   dependArtifact: windows
       #   artifactRepository: release
-      #   version: '1.0.0.0'
+      #   version: '1.0.1.0'
       #   autoIncrement: true

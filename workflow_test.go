@@ -239,3 +239,51 @@ func TestBuildScriptPortable(t *testing.T) {
 		}
 	}
 }
+
+// TestVersionSingleSource 版本号只能写在根目录的 VERSION 文件里。
+//
+// 以前 build.ps1、build.sh、Gitee 的 yml 各写一份，改版本时漏掉一个就会发出
+// 文件名和实际内容对不上的包，所以这里把“单一来源”钉死：
+// 三个出包的地方都读 VERSION，自己不许再写死版本号。
+func TestVersionSingleSource(t *testing.T) {
+	raw, err := os.ReadFile("VERSION")
+	if err != nil {
+		t.Fatalf("读取 VERSION 失败: %s", err)
+	}
+	if bytes.ContainsRune(raw, '\r') {
+		t.Fatal("VERSION 里有 CRLF，脚本读出来会多一个 \\r；请保存为 LF")
+	}
+	version := strings.TrimSpace(string(raw))
+	if !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(version) {
+		t.Fatalf("VERSION 里的内容不像版本号：%q（应该是 1.0.1 这样）", version)
+	}
+	// 程序里 //go:embed 的同一份内容要能读到，否则日志里的版本号会是空的
+	if strings.TrimSpace(versionText) != version {
+		t.Fatalf("程序里嵌入的版本号 %q 和 VERSION 文件 %q 不一致", versionText, version)
+	}
+
+	readers := []struct {
+		file string
+		want string // 必须出现的“读 VERSION”写法
+	}{
+		{"build.sh", "VERSION_FILE"},
+		{"build.ps1", "$versionFile"},
+		{filepath.Join(".workflow", "build-windows.yml"), "< VERSION"},
+	}
+	for _, item := range readers {
+		data, err := os.ReadFile(item.file)
+		if err != nil {
+			t.Fatalf("读取 %s 失败: %s", item.file, err)
+		}
+		text := string(data)
+		if !contains(text, item.want) {
+			t.Fatalf("%s 应该从 VERSION 文件读版本号（缺少 %q）", item.file, item.want)
+		}
+		// 自己写死版本号的样子：VERSION="1.0.0" / $version = '1.0.0'
+		// 注意别误伤 VERSION_FILE="…"、GO_VERSION="1.24.0" 这类别的变量
+		hardCoded := regexp.MustCompile(`(?im)^\s*\$?version\s*=\s*["']?[0-9]`)
+		if loc := hardCoded.FindString(text); loc != "" {
+			t.Fatalf("%s 里还写着版本号（%s…），应该改成读 VERSION 文件", item.file, strings.TrimSpace(loc))
+		}
+	}
+}

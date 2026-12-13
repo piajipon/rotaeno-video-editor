@@ -34,6 +34,12 @@ func appIcon() fyne.Resource {
 	return fyne.NewStaticResource("icon.png", iconPNG)
 }
 
+// 版本号来自仓库根目录的 VERSION 文件：打包脚本和流水线读的是同一个文件，
+// 程序自己也把它嵌进来写进日志，方便对上“这段视频是哪个版本做的”。
+//
+//go:embed VERSION
+var versionText string
+
 // writeStartupFailure 把启动失败的详细信息写到程序目录，写不进去就退到用户目录。
 // 用户把这份文件发过来就能定位问题，不用教他去看日志。
 func writeStartupFailure(text string) string {

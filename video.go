@@ -115,6 +115,9 @@ type videoMeta struct {
 	// 容器里明确写出的帧数（nb_frames），拿不到时为 0。
 	// FrameCount 在拿不到 nb_frames 时会用「时长 × 帧率」估算，所以需要单独记一份。
 	NbFrames int
+	// 视频自带的旋转标记（0/90/180/270）。非 0 时 ffmpeg 解码会先按它把画面转正，
+	// 而 Width/Height 已经是转正后的尺寸；用户再选「旋转原视频」就是在这基础上叠加。
+	Rotation int
 	// HDR 相关：从 mp4 里读到的色彩信息。
 	// HDRTransfer 非空（PQ 或 HLG）表示这是一个能识别出来的 HDR 视频；
 	// HDRPeak 是内容的峰值亮度（nits），用来做针对性还原。
@@ -392,10 +395,15 @@ func probeVideo(path string) (videoMeta, error) {
 			AvgFrameRate string `json:"avg_frame_rate"`
 			RFrameRate   string `json:"r_frame_rate"`
 			Duration     string `json:"duration"`
-			// HDR 判断要靠传输函数（PQ/HLG），峰值亮度看内容亮度元数据
+			// HDR 判断要靠传输函数（PQ/HLG），峰值亮度看内容亮度元数据；
+			// 旋转标记在 side_data 的 Display Matrix 里，老文件写在 tags 的 rotate 上
 			ColorTransfer string `json:"color_transfer"`
-			SideDataList  []struct {
+			Tags          struct {
+				Rotate string `json:"rotate"`
+			} `json:"tags"`
+			SideDataList []struct {
 				SideDataType string `json:"side_data_type"`
+				Rotation     int    `json:"rotation"`
 				MaxContent   int    `json:"max_content"`
 				MaxLuminance string `json:"max_luminance"`
 			} `json:"side_data_list"`
@@ -414,6 +422,27 @@ func probeVideo(path string) (videoMeta, error) {
 			if meta.Width == 0 {
 				meta.Width = stream.Width
 				meta.Height = stream.Height
+				// 手机录的视频常常是「竖着存 + 一个 90° 旋转标记」：播放器读到标记会自动转正，
+				// 我们解码时也不再加 -noautorotate，所以 ffmpeg 同样会先转正。
+				// 转 90°/270° 之后画面的宽高是互换的，这里把 Width/Height 也换成转正后的尺寸，
+				// 后面算每帧字节数、渲染、适配画面才对得上。
+				rotation := 0
+				for _, side := range stream.SideDataList {
+					if side.SideDataType == "Display Matrix" {
+						rotation = side.Rotation
+						break
+					}
+				}
+				if rotation == 0 && stream.Tags.Rotate != "" {
+					// 老文件用 tags 里的 rotate（字符串），没有 side_data
+					if value, err := strconv.Atoi(stream.Tags.Rotate); err == nil {
+						rotation = value
+					}
+				}
+				meta.Rotation = ((rotation % 360) + 360) % 360
+				if meta.Rotation%180 == 90 {
+					meta.Width, meta.Height = meta.Height, meta.Width
+				}
 				meta.FPS = parseRational(stream.AvgFrameRate)
 				if meta.FPS <= 0 {
 					meta.FPS = parseRational(stream.RFrameRate)
@@ -523,8 +552,8 @@ func (m *RotaenoVideoManager) InitVideo(filePath string) error {
 		m.log.Error("probe video %s failed: %s", filePath, err.Error())
 		return errors.New("解析视频失败")
 	}
-	m.log.Info("video meta: %dx%d frames=%d fps=%.3f duration=%.3f audio=%v",
-		meta.Width, meta.Height, meta.FrameCount, meta.FPS, meta.Duration, meta.HasAudio)
+	m.log.Info("video meta: %dx%d frames=%d fps=%.3f duration=%.3f audio=%v rotation=%d（已按显示方向）",
+		meta.Width, meta.Height, meta.FrameCount, meta.FPS, meta.Duration, meta.HasAudio, meta.Rotation)
 
 	m.mutex.Lock()
 	m.filePath = filePath
@@ -593,7 +622,8 @@ func (m *RotaenoVideoManager) readDegrees() {
 
 	const cornerSize = 10
 	// 只把四个角的 10x10 区域裁出来拼成一张 20x20 的小图，大幅减少传输的数据量。
-	// 配置了旋转时先把整帧转过来再裁角，这样读到的色块就是“旋转后画面”的四个角。
+	// 视频自带旋转标记时 ffmpeg 会先把画面转正（滤镜图拿到的 iw/ih 就是转正后的尺寸），
+	// 用户又选了「旋转原视频」的话再叠加一层，所以读到的色块永远是「最终画面」的四个角。
 	// HDR 还原必须排在裁角前面：色块读的就是还原之后的亮度。
 	// 注意：这里必须把滤镜的输出显式 -map 出来，否则 ffmpeg 会直接输出原始画面。
 	m.mutex.Lock()
@@ -623,7 +653,6 @@ func (m *RotaenoVideoManager) readDegrees() {
 	cmd := exec.Command(
 		ffmpegPath(),
 		"-v", "error",
-		"-noautorotate",
 		"-i", m.filePath,
 		"-an",
 		"-fps_mode", "passthrough",
@@ -952,7 +981,6 @@ func (m *RotaenoVideoManager) GetImageByFrame(frame int) (*image.RGBA, error) {
 
 	args := []string{
 		"-v", "error",
-		"-noautorotate",
 		// 放在 -i 之前是输入定位，ffmpeg 会自动解码到精确位置
 		"-ss", timeText,
 		"-i", path,
@@ -1009,7 +1037,6 @@ func (m *RotaenoVideoManager) streamVideoFrames(callback func(index int, img *im
 
 	args := []string{
 		"-v", "error",
-		"-noautorotate",
 		"-i", path,
 		"-map", "0:v:0",
 		"-an",

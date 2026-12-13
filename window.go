@@ -285,6 +285,8 @@ func (w *RotaenoEditerWindow) setup(a fyne.App, configPath string) {
 	}
 	w.log = NewLog(filepath.Join(filepath.Dir(configPath), "rotaeno_editer.log"), w.config.LogLevel)
 	w.log.Info("----Rotaeno Video Editer Start----")
+	// 版本号来自仓库根目录的 VERSION 文件（和打包脚本、流水线同一个来源）
+	w.log.Info("version: %s", strings.TrimSpace(versionText))
 	normalizeVideoConfig(&w.config.VideoConfig)
 	w.log.Info("config: output=%dx%d scale=%.3f circle=%v trail=%v cut=%v audio=%v rings=%d",
 		w.config.VideoConfig.GlobalConfig.Width, w.config.VideoConfig.GlobalConfig.Height,

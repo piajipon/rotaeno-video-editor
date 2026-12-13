@@ -146,7 +146,7 @@ Fyne 自带字体（Inter / Noto Sans / DejaVu）**没有任何中文字形**，
 | 配置 | 说明 |
 | --- | --- |
 | 输出视频宽度 / 高度 | 最终视频的分辨率，默认 1920×1080 |
-| 旋转原视频 | 录制时画面就转过的情况一次性转正：不旋转 / 顺时针 90° / 逆时针 90° / 旋转 180°（单选，不可叠加）。**图像和四角色块的读取方向会同时改变**，切换后会自动重新解析视频 |
+| 旋转原视频 | 录制时画面就转过的情况一次性转正：不旋转 / 顺时针 90° / 逆时针 90° / 旋转 180°（单选，不可叠加）。**图像和四角色块的读取方向会同时改变**，切换后会自动重新解析视频。视频自带旋转标记（手机录横屏常见）时，程序已经按标记自动转正，这个选项是在**此基础上再转**；标记不规范（有的录屏 App 会写反）时才需要手动补一个 |
 | 视频缩放倍率 | 原画面的绘制倍率，**越小画面越小**（0.7 表示按原尺寸的 70% 绘制） |
 | 视频透明度 | 0-255 |
 | 视频开头结尾自动缩放 | 开启后，游戏开始前是“适配画面”的大小，游戏开始时在 N 秒内收拢到配置的倍率，游戏结束后再放大回去；期间**圆环、轨迹、音频环的半径同步向外扩展，直到完全超出画面** |
@@ -309,6 +309,7 @@ zscale(PQ/HLG → 线性, npl=峰值亮度) → 转 bt709 原色 → tonemap 压
 | `使用说明.txt` / `使用说明-macOS.txt` | 随发布包发给最终用户的说明 |
 | `编译说明-macOS.md` | macOS 编译、运行、依赖与排错 |
 | `编译说明-流水线.md` | Gitee Go / GitHub Actions 自动构建与发布说明 |
+| `VERSION` | **软件版本号（唯一来源）**：两个打包脚本和流水线都从这里读，程序也会把它写进日志 |
 | `.workflow/build-windows.yml` | Gitee Go 流水线：交叉编译 Windows 包并上传制品 |
 | `.github/workflows/build-macos.yml` | GitHub Actions：分别编译 macOS arm64 / x86_64 包 |
 | `*_test.go` | 开发期测试（渲染出图、面板截图、短片段输出、界面构建、字体抽取） |
@@ -331,7 +332,12 @@ zscale(PQ/HLG → 线性, npl=峰值亮度) → 转 bt709 原色 → tonemap 压
 
 阈值判定用的是「RGB 是否大于 128」，所以**画面整体亮度直接决定能不能读出色块**：
 HDR 视频按 SDR 解释后会整体压暗，色块掉到 128 以下就读不出来了（详见 4.6 的 HDR还原）。
-裁角滤镜的顺序因此必须是「HDR 还原 → 旋转 → 裁角」。
+裁角滤镜的顺序因此必须是「（自动转正）→ HDR 还原 → 手动旋转 → 裁角」。
+
+> 自动转正由 ffmpeg 自己完成：不再传 `-noautorotate` 之后，视频自带的 Display Matrix
+> 会在滤镜图之前生效，所以 `crop` 里的 `iw`/`ih` 就是转正后的尺寸，四个角自然是
+> 「最终画面」的四个角。`probeVideo` 也按同一套规则把宽高换成转正后的值，
+> 这样 `meta` 尺寸、`rawvideo` 每帧字节数、渲染尺寸三者始终一致。
 
 ### 7.2 视频合成
 
@@ -397,7 +403,7 @@ build.bat
 
 ```
 build\windows\Rotaeno视频编辑器\          ← 开发时直接运行的目录（保留本机配置）
-build\Rotaeno视频编辑器-v1.0.0.zip        ← 发给别人的发布包（约 126 MB）
+build\Rotaeno视频编辑器-v1.0.1.zip        ← 发给别人的发布包（约 126 MB）
 ```
 
 zip 内结构（解压出来就是一个文件夹，双击里面的 exe 即可）：
@@ -432,12 +438,25 @@ chmod +x build.sh
 
 ```
 build/macos-arm64/Rotaeno视频编辑器.app
-build/Rotaeno视频编辑器-macOS-arm64-v1.0.0.zip
-build/Rotaeno视频编辑器-macOS-x86_64-v1.0.0.zip
+build/Rotaeno视频编辑器-macOS-arm64-v1.0.1.zip
+build/Rotaeno视频编辑器-macOS-x86_64-v1.0.1.zip
 ```
 
-### 8.3 自动构建（CI）
+### 8.2.1 版本号写在哪儿
 
+**只有一个地方：仓库根目录的 `VERSION` 文件**（一行，例如 `1.0.1`）。出包的三处都从它读：
+
+| 谁 | 怎么读 |
+| --- | --- |
+| `build.ps1`（Windows） | `$version = (Get-Content VERSION -Raw).Trim()`，进 zip 文件名 |
+| `build.sh`（macOS） | `VERSION="$(tr -d '\r\n' < VERSION)"`，进 zip 文件名和 `Info.plist` |
+| `.workflow/build-windows.yml`（Gitee Go） | `VERSION="$(tr -d '\r\n' < VERSION)"`，进 zip 文件名和发行版 Tag `v<版本>` |
+
+程序本身也 `//go:embed VERSION`，启动时把版本号写进日志（`version: 1.0.1`），
+这样拿到用户的日志就能确认他装的是哪个版本。`TestVersionSingleSource` 会检查
+这三处没有自己写死版本号。
+
+### 8.3 自动构建（CI）
 | 平台 | 在哪构建 | 配置文件 |
 | --- | --- | --- |
 | Windows | Gitee Go（Linux 构建机 + mingw 交叉编译） | `.workflow/build-windows.yml` |
@@ -521,7 +540,9 @@ go test -run TestExtractTTF -v                 # .ttc 字体集合抽取
 * 预览是“按需定点解码”的：GOP 较长的视频上单帧预览会有 0.2~0.5 秒延迟，属正常现象。
 * 输出是按顺序整体重新解码 + 渲染 + 编码的，1080p60 的视频大致需要几分钟。
 * 只有 H.264 软件编码（libx264 / CRF 20 / preset medium），暂不支持自定义码率与硬件编码。
-* 用 `-noautorotate` 忽略视频自带的旋转元数据，保证四角色块位置和画面尺寸始终一致。
+* **视频自带旋转标记（Display Matrix / `rotate` tag）时按标记自动转正**：手机录横屏常是
+  “竖着存 + 一个 90° 标记”，解码时 ffmpeg 会先按标记把画面转过来，程序解析出的宽高也是转正后的尺寸。
+  用户再选「旋转原视频」就是在这基础上叠加，四角色块始终从“最终画面”里读。
 
 ---
 

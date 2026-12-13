@@ -9,11 +9,20 @@ param(
     [switch]$NoZip
 )
 
-# 发布版本号，只影响 zip 的文件名
-$version = '1.0.0'
-
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+
+# 版本号统一写在仓库根目录的 VERSION 文件里（只改那一处），
+# macOS 的 build.sh 和两条流水线读的也是它。版本号会进 zip 文件名。
+$versionFile = Join-Path $root 'VERSION'
+if (-not (Test-Path $versionFile)) {
+    throw "找不到 $versionFile（版本号统一写在这个文件里，例如 1.0.1）"
+}
+$version = (Get-Content $versionFile -Raw).Trim()
+if ([string]::IsNullOrWhiteSpace($version)) {
+    throw "$versionFile 是空的，请在里面写上版本号（例如 1.0.1）"
+}
+Write-Host "版本号：$version" -ForegroundColor Green
 
 # ---------------------------------------------------------------- 编码自检
 # 本文件必须带 BOM：没有 BOM 时 Windows PowerShell 5.1 会按系统 ANSI 代码页解析脚本，

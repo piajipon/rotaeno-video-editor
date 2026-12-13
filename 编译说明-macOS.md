@@ -68,8 +68,8 @@ chmod +x build.sh      # 如果是从 Windows 拷过来的压缩包，需要补�
 build/
 ├── macos-arm64/Rotaeno视频编辑器.app
 ├── macos-amd64/Rotaeno视频编辑器.app
-├── Rotaeno视频编辑器-macOS-arm64-v1.0.0.zip     ← 发给 Apple 芯片用户
-└── Rotaeno视频编辑器-macOS-x86_64-v1.0.0.zip    ← 发给 Intel 用户
+├── Rotaeno视频编辑器-macOS-arm64-v1.0.1.zip     ← 发给 Apple 芯片用户
+└── Rotaeno视频编辑器-macOS-x86_64-v1.0.1.zip    ← 发给 Intel 用户
 ```
 
 （不加 `--arch` 时只出当前机器架构那一个。）
