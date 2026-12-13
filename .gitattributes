@@ -10,10 +10,13 @@
 
 # 二进制文件不要做任何换行符转换
 *.exe binary
+*.ico binary
+*.icns binary
+*.syso binary
 *.mp4 binary
 *.jpg binary
 *.png binary
 *.ttf binary
 *.ttc binary
 *.otf binary
-darwin/ffmpeg/* binary
+darwin/*/ffmpeg/* binary

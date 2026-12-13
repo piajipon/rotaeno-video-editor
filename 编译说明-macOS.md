@@ -26,7 +26,8 @@ go version           # 应该输出 go1.24.x darwin/arm64 之类
 ```
 
 项目本身不依赖 Homebrew，也不需要另外安装 ffmpeg —— macOS 版的
-`ffmpeg` / `ffprobe` 已经放在仓库的 `darwin/ffmpeg/` 目录里，编译时会被复制进 `.app`。
+`ffmpeg` / `ffprobe` 已经按架构分开放好：`darwin/x86_64/ffmpeg/`、`darwin/arm64/ffmpeg/`，
+`build.sh` 会按目标架构自动挑对应那份复制进 `.app`。
 
 > **网络**：第一次编译时 Go 需要下载依赖模块（fyne、draw2d、gonum 等），需要能访问
 > `proxy.golang.org`。国内网络可以先设置镜像：
@@ -146,24 +147,36 @@ build/macos-arm64/Rotaeno视频编辑器.app/Contents/MacOS/Rotaeno视频编辑�
 | 系统版本 | macOS 11+（`Info.plist` 里写的是 `LSMinimumSystemVersion 11.0`） |
 | 图形 | OpenGL 2.1（Fyne 的要求）。macOS 上 OpenGL 虽然被标记为废弃，但系统一直提供 3.2 兼容实现，**正常情况下都能用**；虚拟机和远程登录环境可能不可用 |
 | 中文字体 | 系统自带苹方（`/System/Library/Fonts/PingFang.ttc`）。Fyne 只能解析单字体文件，而苹方是 `.ttc` 集合，所以程序启动时会**自动把集合里的第一个字体抽出来**（见 `theme.go` 的 `extractTTFFace`）。实在找不到字体时会弹窗提示，可以把任意中文 `.ttf` 改名为 `font.ttf` 放进 `Contents/MacOS/` |
-| ffmpeg | 已随 `.app` 打包。架构必须和运行机器匹配：Apple 芯片要 arm64 版，Intel 要 x86_64 版（Intel 版在 Apple 芯片上需要装 Rosetta） |
+| ffmpeg | 已随 `.app` 打包，**按架构各带一份**：arm64 包带 `darwin/arm64/ffmpeg/`，x86_64 包带 `darwin/x86_64/ffmpeg/`。打包脚本会检查架构，不一致时警告 |
 
 ### 4.1 ffmpeg 的架构问题
 
-`darwin/ffmpeg/` 里现成的那两个二进制是 **x86_64**（Intel）的。`build.sh` 会检查它们的架构，
-和 `.app` 不一致时打印警告。三种处理方式：
+仓库里按架构分开放，`build.sh` 按目标架构自动选：
 
-1. **不管它**：Apple 芯片上第一次转码时 macOS 会提示安装 Rosetta 2
-   （`softwareupdate --install-rosetta`），装完就能用，只是速度略慢；
-2. **放一份原生 arm64 的**：把 arm64 版的 `ffmpeg` / `ffprobe` 放到 `darwin/ffmpeg-arm64/`，
-   `build.sh` 会自动优先使用它（Intel 版同理放 `darwin/ffmpeg-amd64/`）；
-3. **合成通用二进制**：把两份 ffmpeg 用 `lipo` 合并后放进 `darwin/ffmpeg/`，
-   这样两个包都能用同一份：
+| 目标架构 | 取哪个目录 | 说明 |
+| --- | --- | --- |
+| `--arch=arm64` | `darwin/arm64/ffmpeg/` | arm64 原生（静态编译，只依赖系统库），最低 macOS 12 |
+| `--arch=x86_64` | `darwin/x86_64/ffmpeg/` | x86_64（静态编译），最低 macOS 10.9 |
 
-   ```bash
-   lipo -create ffmpeg-x86_64 ffmpeg-arm64 -output darwin/ffmpeg/ffmpeg
-   lipo -create ffprobe-x86_64 ffprobe-arm64 -output darwin/ffmpeg/ffprobe
-   ```
+选择逻辑（`ffmpeg_dir_for`）的完整优先级：
+
+1. `darwin/<架构>/ffmpeg/`（现在的做法，架构名是 `x86_64` / `arm64`，和 Mach-O 里一致）；
+2. `darwin/ffmpeg-<GOARCH>/`（早期预留的写法，目录名是 `amd64` / `arm64`）；
+3. `darwin/ffmpeg/`（老版本共用的目录，只有一个架构）。
+
+> **为什么必须分架构**：Apple 芯片上跑 Intel 版 ffmpeg 需要系统装 Rosetta 2，
+> 没装的话打开程序就会弹窗 `无法运行 ffmpeg（尝试的路径：…/Contents/MacOS/ffmpeg/ffmpeg）`
+> —— 之前就是因为 arm64 包里也是 Intel 版 ffmpeg，iMac 用户踩到了这个坑。
+> 现在 arm64 包里带的是原生 arm64 版，用户不需要装任何额外东西。
+
+> **Apple 芯片只认“有签名”的二进制**：没签名的 arm64 程序会被系统直接杀掉。
+> `build.sh` 复制完会用 `codesign --force --sign -` 把包内的 ffmpeg/ffprobe 单独签一遍 ad-hoc。
+
+如果以后想两个包共用一份，也可以合成通用二进制放进 `darwin/<架构>/ffmpeg/`：
+
+```bash
+lipo -create darwin/x86_64/ffmpeg/ffmpeg darwin/arm64/ffmpeg/ffmpeg -output darwin/universal-ffmpeg
+```
 
 ---
 

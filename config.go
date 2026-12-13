@@ -86,7 +86,22 @@ type VideoConfig struct {
 	// 原视频需要顺时针旋转的角度，只能是 0 / 90 / 180 / 270 之一。
 	// 用于录制时画面就转过的视频：旋转图像本身，同时四角色块也从旋转后的画面里读。
 	Rotate int `json:"rotate"`
+	// 手动模式：是否把 HDR 画面还原成 SDR。
+	// 能自动识别出 HDR 类型（PQ/HLG）时不用这个开关，程序会直接按元数据转换。
+	HDRToSDR bool `json:"hdrToSDR"`
+	// 手动模式的峰值亮度（nits）：HDR 内容的最亮值，调小画面更亮、调大更暗
+	HDRPeak float64 `json:"hdrPeak"`
+	// 手动模式的色调映射算法，取 hdrAlgorithmNames 的下标
+	HDRAlgorithm int `json:"hdrAlgorithm"`
+	// 手动模式的去饱和强度（0~3，越大颜色越淡）
+	HDRDesat float64 `json:"hdrDesat"`
 }
+
+// HDR 色调映射算法，顺序和界面下拉框一致；第一项是"不做压缩、直接映射"
+var hdrAlgorithmNames = []string{"直接映射", "Mobius", "Reinhard", "Hable"}
+
+// 对应 ffmpeg tonemap 滤镜的算法名，空字符串表示不加 tonemap
+var hdrAlgorithmFilters = []string{"", "mobius", "reinhard", "hable"}
 
 // 原视频旋转选项的名字与对应的顺时针角度，界面上用下拉框选择
 var videoRotateNames = []string{"不旋转", "顺时针旋转 90°", "逆时针旋转 90°", "旋转 180°"}
@@ -269,6 +284,11 @@ func defaultVideoConfig() RotaenoVideoConfig {
 			Shrink:     false,
 			ShrinkTime: 2,
 			Rotate:     0,
+			// HDR 默认不转换；只有用户明确勾选（或能自动识别出 HDR 类型）时才处理
+			HDRToSDR:     false,
+			HDRPeak:      203,
+			HDRAlgorithm: 1,
+			HDRDesat:     0,
 		},
 		BackgroundConfig: BackgroundConfig{
 			Color:       Color{R: 0, G: 0, B: 0, A: 255},
@@ -327,6 +347,22 @@ func normalizeVideoConfig(cfg *RotaenoVideoConfig) {
 	// 旋转只能是 0/90/180/270，其它值当成不旋转
 	if cfg.VideoConfig.Rotate != 90 && cfg.VideoConfig.Rotate != 180 && cfg.VideoConfig.Rotate != 270 {
 		cfg.VideoConfig.Rotate = 0
+	}
+	// HDR 参数：峰值亮度按常见 HDR 内容范围夹一下，算法只能是列表里的项
+	if math.IsNaN(cfg.VideoConfig.HDRPeak) || cfg.VideoConfig.HDRPeak < 50 {
+		cfg.VideoConfig.HDRPeak = 203
+	}
+	if cfg.VideoConfig.HDRPeak > 4000 {
+		cfg.VideoConfig.HDRPeak = 4000
+	}
+	if cfg.VideoConfig.HDRAlgorithm < 0 || cfg.VideoConfig.HDRAlgorithm >= len(hdrAlgorithmNames) {
+		cfg.VideoConfig.HDRAlgorithm = 0
+	}
+	if math.IsNaN(cfg.VideoConfig.HDRDesat) || cfg.VideoConfig.HDRDesat < 0 {
+		cfg.VideoConfig.HDRDesat = 0
+	}
+	if cfg.VideoConfig.HDRDesat > 3 {
+		cfg.VideoConfig.HDRDesat = 3
 	}
 	if cfg.VideoConfig.ShrinkTime < 0 || math.IsNaN(cfg.VideoConfig.ShrinkTime) {
 		cfg.VideoConfig.ShrinkTime = 0

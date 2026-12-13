@@ -42,10 +42,32 @@ Rotaeno 视频编辑器 使用说明（macOS 版）
           放进 .app 内部：右键 .app → “显示包内容” → Contents/MacOS/ ，重启程序；
        b. 或者在“系统设置 → 通用 → 语言与地区”里把中文加进去并下载语言包。
 
+    情况 4：打开时弹窗“无法运行 ffmpeg（尝试的路径：…/Contents/MacOS/ffmpeg/ffmpeg）”
+       说明程序里的 ffmpeg 启动不了。发布包里已经按架构各带了一份
+       （Apple 芯片的包带 arm64 版，Intel 的包带 x86_64 版），所以通常不是缺东西，
+       而是下面几种情况：
+
+       a. 用第三方解压工具解压，丢了执行权限（最常见）：
+          打开“终端”，粘贴下面这行（路径按实际改），回车：
+            chmod +x "/Applications/Rotaeno视频编辑器.app/Contents/MacOS/ffmpeg/"*
+          然后再打开程序。
+
+       b. 包被人动过、或者解压不完整：
+          把 .app 删掉，重新解压一份发布包（建议用系统自带的“归档实用工具”双击解压）。
+
+       c. 如果你用的是旧版本的 arm64 包（早期版本里带的是 Intel 版 ffmpeg），
+          换成新版发布包即可；或者装一次 Rosetta 2：
+            softwareupdate --install-rosetta --agree-to-license
+
+       另外你也可以把日志发给我：
+         ~/Library/Application Support/Rotaeno视频编辑器/rotaeno_editer.log
+       里面会记下 ffmpeg 用的是哪个路径、报的什么错。
+
 四、运行环境要求
     · macOS 11（Big Sur）或更新，Apple 芯片（arm64）或 Intel（x86_64）
     · 不需要安装 .NET / Python / Java / 其它运行库，也不需要联网
-    · ffmpeg 已经打包在 .app 里面，不用另外下载
+    · ffmpeg 已经按架构打包在 .app 里面，不用另外下载；
+      Apple 芯片的包带原生 arm64 ffmpeg，**不需要装 Rosetta**
     · 程序不要放进只读的 DMG 或系统保护目录里
 
 五、文件都在哪里

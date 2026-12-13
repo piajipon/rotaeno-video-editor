@@ -4,7 +4,7 @@ package main
 //
 // 界面分左右两部分：
 // 左边是视频预览区（画面、进度条、时间、解析状态、输出状态），
-// 右边是配置区，用顶部两排按钮切换“视频/背景/圆环/轨迹/裁切/音频”六个分类面板，
+// 右边是配置区，用顶部两排按钮切换“视频/背景/圆环/轨迹/音频”五个分类面板，
 // 底部是输出按钮。
 //
 // 输出视频时会把除了“中断输出”以外的所有按钮和输入框全部禁用，输出结束或中断后恢复，
@@ -35,7 +35,7 @@ import (
 )
 
 // 右侧配置面板的分类标题
-var configPanelNames = []string{"视频设置", "背景设置", "圆环设置", "轨迹设置", "裁切设置", "音频可视化"}
+var configPanelNames = []string{"视频设置", "背景设置", "圆环设置", "轨迹设置", "音频可视化", "HDR还原"}
 
 // RotaenoEditerWindow 是主窗口
 type RotaenoEditerWindow struct {
@@ -97,6 +97,22 @@ type RotaenoEditerWindow struct {
 	toolError string
 	// 没有找到中文字体：界面中文会显示成方块，需要提示用户
 	fontMissing bool
+
+	// HDR 相关控件：解析期间要禁用，识别到 HDR 时勾选框勾上并禁用
+	checkHDR           *widget.Check
+	entryHDRPeak       *widget.Entry
+	selectHDRAlgorithm *widget.Select
+	entryHDRDesat      *widget.Entry
+	buttonHDRApply     *widget.Button
+	// HDR 那一“系列”顶部的说明：自动还原时显示已还原，否则提示可能需要手动还原
+	labelHDRStatus *widget.Label
+	// 程序在刷新 HDR 控件状态时为 true，避免把显示值写回配置
+	updatingHDR bool
+	// 旋转原视频下拉框：解析期间禁用，否则中途切换会让角度和画面错位
+	selectRotate *widget.Select
+	// 正在重新解析（已经点了确定/换了旋转，但 InitVideo 还在探测），
+	// 这段窗口也要算“读取中”，控件不能放开
+	startingRead bool
 }
 
 // addEditable 登记一个需要在输出期间锁定的控件
@@ -308,6 +324,126 @@ func (w *RotaenoEditerWindow) setup(a fyne.App, configPath string) {
 	w.startUpdateLoops()
 	// 启动时没有视频，先渲染一帧只有背景和圆环的空画面，避免预览框是灰块
 	w.videoManager.GetFrame(0)
+	// HDR / 旋转控件的初始可用状态（没有视频时也是可用的）
+	w.refreshLoadingState()
+}
+
+// refreshLoadingState 刷新「解析期间不能改」的控件：
+// 旋转原视频和 HDR 设置都会影响四角色块的读取方式，解析中途改会让画面和角度对不上。
+func (w *RotaenoEditerWindow) refreshLoadingState() {
+	if w.selectRotate == nil {
+		return // 界面还没建好（例如单元测试里只调了部分构建函数）
+	}
+	// startingRead 覆盖“刚点了确定/换了旋转、InitVideo 里的探测还没结束”的窗口：
+	// 那一段也是同步的、要几百毫秒，同样不能改这些控件
+	loading := w.startingRead || w.videoManager.ReadingVideo()
+	if loading {
+		w.selectRotate.Disable()
+	} else {
+		w.enableIfUnlocked(w.selectRotate)
+	}
+	w.refreshHDRState()
+}
+
+// refreshHDRState 刷新 HDR 这一系列：
+// 顶部的说明文字随“是否解析中 / 是否自动识别到 HDR”变化；
+// 解析期间一律禁用；能识别出 HDR 类型时勾选框勾上并禁用（按元数据自动还原），参数也禁用。
+func (w *RotaenoEditerWindow) refreshHDRState() {
+	if w.checkHDR == nil {
+		return
+	}
+	transfer, peak := w.videoManager.HDRInfo()
+	detected := transfer != ""
+	loading := w.videoManager.ReadingVideo()
+	cfg := &w.config.VideoConfig.VideoConfig
+
+	// 顶部说明：自动还原了就明确告诉用户“已经还原好了”，否则给出手动还原的提示
+	switch {
+	case loading:
+		w.labelHDRStatus.SetText("正在解析视频，稍后会给出 HDR 判断结果…")
+	case detected:
+		name := transfer
+		if transfer == "smpte2084" {
+			name = "PQ（HDR10）"
+		} else if transfer == "arib-std-b67" {
+			name = "HLG"
+		}
+		w.labelHDRStatus.SetText(fmt.Sprintf(
+			"已自动还原：识别到 %s，已按视频内的元数据还原（内容峰值约 %.0f nit），下面的参数无需设置。", name, peak))
+	case w.config.InputFile == "":
+		w.labelHDRStatus.SetText("加载视频后会自动判断这段视频是不是 HDR。")
+	default:
+		w.labelHDRStatus.SetText("若画面明显偏暗、旋转矫正也没生效，可能是一段 HDR 视频：勾选下面这项并点「确定」试试。")
+	}
+
+	// 改显示值时会触发控件的 OnChanged，这里先立个标记，别把显示值写回配置
+	w.updatingHDR = true
+	if detected {
+		// 识别到 HDR：显示真正会用到的参数（元数据峰值 + 直接映射、不去饱和）
+		w.checkHDR.SetChecked(true)
+		if peak > 0 {
+			w.entryHDRPeak.SetText(strconv.Itoa(int(peak)))
+		}
+		w.selectHDRAlgorithm.SetSelectedIndex(0)
+		w.entryHDRDesat.SetText("0")
+	} else {
+		w.checkHDR.SetChecked(cfg.HDRToSDR)
+		w.entryHDRPeak.SetText(strconv.FormatFloat(cfg.HDRPeak, 'f', -1, 64))
+		w.selectHDRAlgorithm.SetSelectedIndex(cfg.HDRAlgorithm)
+		w.entryHDRDesat.SetText(strconv.FormatFloat(cfg.HDRDesat, 'f', -1, 64))
+	}
+	w.updatingHDR = false
+
+	// 可用性：解析中、或已经被自动识别（此时用不到手动参数）都禁用
+	items := []fyne.Disableable{w.checkHDR, w.entryHDRPeak, w.selectHDRAlgorithm, w.entryHDRDesat, w.buttonHDRApply}
+	for _, item := range items {
+		if detected || loading {
+			item.Disable()
+		} else {
+			w.enableIfUnlocked(item)
+		}
+	}
+}
+
+// applyHDRSetting 应用 HDR 设置：先把配置同步给管理器，再重新解析视频。
+// 之所以要“确定”按钮，是因为解析一次要好几秒，边打字边解析会很难受。
+func (w *RotaenoEditerWindow) applyHDRSetting() {
+	w.applyConfig()
+	if w.config.InputFile == "" {
+		w.labelReadingStatus.SetText("HDR 设置已保存（还没有加载视频）")
+		return
+	}
+	w.restartReading("HDR 设置已改变，正在重新解析视频…")
+}
+
+// restartReading 重新解析当前视频：重置进度、进入解析状态。
+// 选新视频、改旋转方向、改 HDR 设置都会走这里。
+func (w *RotaenoEditerWindow) restartReading(statusText string) bool {
+	w.labelReadingStatus.SetText(statusText)
+	w.buttonOutput.Disable()
+	w.progressReading.SetValue(0)
+	w.progressReading.Show()
+	w.sliderFrame.Min = 0
+	w.sliderFrame.SetValue(0)
+	w.sliderFrame.Max = 0
+	w.sliderFrame.Refresh()
+	// 先把控件锁上再开解析：InitVideo 里要同步探测一遍 ffprobe（几百毫秒），
+	// 这一段也算“视频读取中”，不能让用户在这时候改旋转方向或 HDR 设置
+	w.startingRead = true
+	w.refreshLoadingState()
+	err := w.videoManager.InitVideo(w.config.InputFile)
+	w.startingRead = false
+	w.refreshLoadingState()
+	if err != nil {
+		w.labelReadingStatus.SetText(err.Error())
+		return false
+	}
+	w.buttonSelectVideo.SetText("停止解析")
+	w.buttonSelectVideo.OnTapped = func() {
+		w.stopVideo()
+	}
+	w.highlightSelectVideo(false)
+	return true
 }
 
 // saveConfig 把当前配置写入配置文件
@@ -396,15 +532,15 @@ func (w *RotaenoEditerWindow) buildVideoPanel() {
 	)
 }
 
-// buildConfigPanels 构建右侧的六个配置面板
+// buildConfigPanels 构建右侧的配置面板（裁切已经并到视频设置里，HDR 单独一个页签放在最后）
 func (w *RotaenoEditerWindow) buildConfigPanels() {
 	w.panels = []*fyne.Container{
 		w.buildVideoSettings(),
 		w.buildBackgroundSettings(),
 		w.buildCircleSettings(),
 		w.buildTrailSettings(),
-		w.buildCutSettings(),
 		w.buildAudioSettings(),
+		w.buildHDRSettings(),
 	}
 	w.scrollConfig = container.NewVScroll(w.panels[0])
 }
@@ -462,6 +598,15 @@ func (w *RotaenoEditerWindow) buildVideoSettings() *fyne.Container {
 		}
 	}
 	w.addEditable(rotateSelect)
+	w.selectRotate = rotateSelect
+
+	// 裁切环（原来单独一个面板，现在并进视频设置）
+	cutRadiusRow, _ := w.numberRow("裁切半径：", func() float64 {
+		return cfg.CutConfig.Radius
+	}, func(value float64) {
+		cfg.CutConfig.Radius = value
+		w.applyConfig()
+	}, 0, 20000, "px")
 
 	widthRow, _ := w.numberRow("输出视频宽度：", func() float64 {
 		return float64(cfg.GlobalConfig.Width)
@@ -498,6 +643,82 @@ func (w *RotaenoEditerWindow) buildVideoSettings() *fyne.Container {
 		alphaRow,
 		shrinkCheck,
 		shrinkRow,
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle("裁切", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		w.checkBox("启用裁切环（裁掉原视频超出圆环外的部分）", cfg.CutConfig.Enable, func(checked bool) {
+			cfg.CutConfig.Enable = checked
+			w.applyConfig()
+		}),
+		cutRadiusRow,
+	)
+}
+
+// buildHDRSettings 构建“HDR还原”面板。
+// HDR 画面直接按 SDR 解释会整体压暗，四角色块也跟着读不出角度。
+// 能自动识别出 HDR 类型时按 mp4 里的元数据还原（勾选框勾上并禁用）；
+// 识别不到时由用户勾选、调参数，改完点“确定”才生效（要重新解析视频）。
+func (w *RotaenoEditerWindow) buildHDRSettings() *fyne.Container {
+	cfg := &w.config.VideoConfig
+	// 面板顶部那行说明当前是“已自动还原”还是“可能需要手动还原”
+	w.labelHDRStatus = widget.NewLabel("")
+	// 提示文字比较长，让它自动换行，避免把面板撑宽
+	w.labelHDRStatus.Wrapping = fyne.TextWrapWord
+
+	w.checkHDR = widget.NewCheck("HDR 还原为 SDR", func(checked bool) {
+		if w.updatingHDR {
+			return // 程序自己在刷新控件状态，不要把显示值写回配置
+		}
+		cfg.VideoConfig.HDRToSDR = checked
+	})
+	w.checkHDR.SetChecked(cfg.VideoConfig.HDRToSDR)
+
+	peakRow, peakEntry := w.numberRow("峰值亮度：", func() float64 {
+		return cfg.VideoConfig.HDRPeak
+	}, func(value float64) {
+		if w.updatingHDR {
+			return
+		}
+		cfg.VideoConfig.HDRPeak = value
+	}, 50, 4000, "nit")
+	w.entryHDRPeak = peakEntry
+
+	w.selectHDRAlgorithm = widget.NewSelect(hdrAlgorithmNames, func(selected string) {
+		if w.updatingHDR {
+			return
+		}
+		for index, name := range hdrAlgorithmNames {
+			if name == selected {
+				cfg.VideoConfig.HDRAlgorithm = index
+			}
+		}
+	})
+	w.selectHDRAlgorithm.SetSelectedIndex(cfg.VideoConfig.HDRAlgorithm)
+
+	desatRow, desatEntry := w.numberRow("去饱和强度：", func() float64 {
+		return cfg.VideoConfig.HDRDesat
+	}, func(value float64) {
+		if w.updatingHDR {
+			return
+		}
+		cfg.VideoConfig.HDRDesat = value
+	}, 0, 3, "(0-3)")
+	w.entryHDRDesat = desatEntry
+
+	w.buttonHDRApply = widget.NewButton("确定", func() {
+		w.applyHDRSetting()
+	})
+	w.addEditable(w.buttonHDRApply)
+
+	return container.NewVBox(
+		w.labelHDRStatus,
+		w.checkHDR,
+		peakRow,
+		widget.NewLabel("色调映射算法："),
+		w.selectHDRAlgorithm,
+		desatRow,
+		container.NewHBox(w.buttonHDRApply, widget.NewLabel("改完点这里才会生效")),
+		widget.NewSeparator(),
+		widget.NewLabel("说明：\n1. HDR 视频按 SDR 解释会整体压暗，\n   四角色块也会跟着变暗，\n   导致旋转矫正失效。\n2. 能自动识别出 HDR 类型时\n   （PQ / HLG）会按视频内的元数据\n   还原，此时参数不可调。\n3. 识别不到时勾选上面的选项，\n   再按画面调下面三个参数，\n   点「确定」后重新解析视频生效。\n4. 峰值亮度调小画面更亮、调大更暗。"),
 	)
 }
 
@@ -692,24 +913,6 @@ func (w *RotaenoEditerWindow) buildTrailSettings() *fyne.Container {
 	}
 	content = append(content, colorRows...)
 	return container.NewVBox(content...)
-}
-
-// buildCutSettings 构建“裁切设置”面板
-func (w *RotaenoEditerWindow) buildCutSettings() *fyne.Container {
-	cfg := &w.config.VideoConfig.CutConfig
-	radiusRow, _ := w.numberRow("半径：", func() float64 {
-		return cfg.Radius
-	}, func(value float64) {
-		cfg.Radius = value
-		w.applyConfig()
-	}, 0, 20000, "px")
-	return container.NewVBox(
-		w.checkBox("启用裁切环（裁掉原视频超出圆环外的部分）", cfg.Enable, func(checked bool) {
-			cfg.Enable = checked
-			w.applyConfig()
-		}),
-		radiusRow,
-	)
 }
 
 // buildAudioSettings 构建“音频可视化”面板
@@ -936,24 +1139,7 @@ func (w *RotaenoEditerWindow) reloadVideoForRotation() {
 	if w.config.InputFile == "" {
 		return
 	}
-	w.labelReadingStatus.SetText("旋转方向已改变，正在重新解析视频…")
-	w.buttonOutput.Disable()
-	w.progressReading.SetValue(0)
-	w.progressReading.Show()
-	w.sliderFrame.Min = 0
-	w.sliderFrame.SetValue(0)
-	w.sliderFrame.Max = 0
-	w.sliderFrame.Refresh()
-	if err := w.videoManager.InitVideo(w.config.InputFile); err != nil {
-		w.labelReadingStatus.SetText(err.Error())
-		w.log.Error("reload video for rotation failed: %s", err.Error())
-		return
-	}
-	w.buttonSelectVideo.SetText("停止解析")
-	w.buttonSelectVideo.OnTapped = func() {
-		w.stopVideo()
-	}
-	w.highlightSelectVideo(false)
+	w.restartReading("旋转方向已改变，正在重新解析视频…")
 }
 
 // selectVideo 选择要处理的视频
@@ -969,28 +1155,10 @@ func (w *RotaenoEditerWindow) selectVideo() {
 		}
 		defer reader.Close()
 
-		w.labelReadingStatus.SetText("正在解析视频…")
-		w.buttonOutput.Disable()
-		w.progressReading.SetValue(0)
-		w.progressReading.Show()
-		w.sliderFrame.Min = 0
-		w.sliderFrame.SetValue(0)
-		w.sliderFrame.Max = 0
-		w.sliderFrame.Refresh()
-		w.highlightSelectVideo(false)
-
 		w.config.InputFile = reader.URI().Path()
 		w.config.OutputFile = strings.TrimSuffix(w.config.InputFile, filepath.Ext(w.config.InputFile)) + "_edit.mp4"
 		w.labelSelectedVideo.SetText(filepath.Base(w.config.InputFile))
-
-		if err := w.videoManager.InitVideo(w.config.InputFile); err != nil {
-			w.labelReadingStatus.SetText(err.Error())
-			return
-		}
-		w.buttonSelectVideo.SetText("停止解析")
-		w.buttonSelectVideo.OnTapped = func() {
-			w.stopVideo()
-		}
+		w.restartReading("正在解析视频…")
 	}, w.window)
 	fileOpen.SetFilter(storage.NewExtensionFileFilter([]string{".mp4", ".m4a", ".avi", ".wmv", ".mov", ".flv", ".mkv"}))
 	if w.config.InputFile != "" {
@@ -1208,6 +1376,8 @@ func (w *RotaenoEditerWindow) startUpdateLoops() {
 						w.labelReadingStatus.SetText(fmt.Sprintf("正在解析视频：%d / %d（%d%%）",
 							info.ReadFrame, info.TotalFrame, percent))
 					}
+					// 解析开始/结束都会影响“旋转原视频”和 HDR 设置的可用性
+					w.refreshLoadingState()
 				})
 			}
 		}
