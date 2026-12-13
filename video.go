@@ -262,7 +262,7 @@ func exeDir() string {
 // toolPath 查找 ffmpeg/ffprobe：
 // 优先使用可执行文件旁边的 ffmpeg 目录（发布版就是这个布局：Windows 是 exe 旁边的
 // ffmpeg\，macOS 是 .app 包内 Contents/MacOS/ffmpeg/），
-// 其次当前工作目录下的 ffmpeg 和各平台的打包源目录（windows\ffmpeg、darwin\ffmpeg），
+// 其次当前工作目录下的 ffmpeg、各平台的打包源目录（windows\ffmpeg、darwin\<架构>\ffmpeg），
 // 最后回退到系统 PATH，尽量保证在任何机器上都能直接运行。
 func toolPath(name string) string {
 	candidates := []string{
@@ -270,11 +270,19 @@ func toolPath(name string) string {
 		filepath.Join(exeDir(), "ffmpeg", name),
 	}
 	if wd, err := os.Getwd(); err == nil {
+		// 直接在仓库根目录跑时用打包源目录里的 ffmpeg；
+		// darwin 下分架构放（darwin/x86_64/ffmpeg、darwin/arm64/ffmpeg），目录名和 Mach-O 的一致
+		macArch := runtime.GOARCH
+		if macArch == "amd64" {
+			macArch = "x86_64"
+		}
 		candidates = append(candidates,
 			filepath.Join(wd, "ffmpeg", toolName(name)),
 			filepath.Join(wd, "ffmpeg", name),
 			filepath.Join(wd, "windows", "ffmpeg", toolName(name)),
 			filepath.Join(wd, "windows", "ffmpeg", name),
+			filepath.Join(wd, "darwin", macArch, "ffmpeg", toolName(name)),
+			filepath.Join(wd, "darwin", macArch, "ffmpeg", name),
 			filepath.Join(wd, "darwin", "ffmpeg", toolName(name)),
 			filepath.Join(wd, "darwin", "ffmpeg", name),
 		)

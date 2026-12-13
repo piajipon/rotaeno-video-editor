@@ -19,4 +19,4 @@
 *.ttf binary
 *.ttc binary
 *.otf binary
-darwin/ffmpeg/* binary
+darwin/*/ffmpeg/* binary

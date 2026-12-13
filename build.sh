@@ -14,7 +14,8 @@
 # 依赖：
 #   - Xcode 命令行工具（clang / codesign / ditto）：xcode-select --install
 #   - Go 1.24 或更新：https://go.dev/dl/
-#   - 项目里的 darwin/ffmpeg/ 目录（也可按架构放 darwin/ffmpeg-arm64/、darwin/ffmpeg-amd64/）
+#   - 项目里的 ffmpeg（按架构分开放：darwin/x86_64/ffmpeg/、darwin/arm64/ffmpeg/，
+#     打包时按目标架构自动选；旧写法 darwin/ffmpeg-arm64/ 和共用目录 darwin/ffmpeg/ 也认）
 set -euo pipefail
 
 # 版本号，只影响 zip 的文件名
@@ -84,10 +85,16 @@ arch_label() {
     esac
 }
 
-# 选择这个架构要打包的 ffmpeg 目录：
-# 优先 darwin/ffmpeg-<arch>/（专门放的该架构二进制），否则退回 darwin/ffmpeg/
+# 选择这个架构要打包的 ffmpeg 目录，按优先级：
+#   1. darwin/<架构>/ffmpeg/     —— 现在的做法：x86_64、arm64 各一份（目录名用 x86_64 / arm64）
+#   2. darwin/ffmpeg-<GOARCH>/   —— 早期预留的写法（amd64 / arm64）
+#   3. darwin/ffmpeg/            —— 老版本的共用目录，只有一个架构
 ffmpeg_dir_for() {
-    if [ -d "$ROOT/darwin/ffmpeg-$1" ]; then
+    local label
+    label="$(arch_label "$1")"
+    if [ -d "$ROOT/darwin/$label/ffmpeg" ]; then
+        echo "$ROOT/darwin/$label/ffmpeg"
+    elif [ -d "$ROOT/darwin/ffmpeg-$1" ]; then
         echo "$ROOT/darwin/ffmpeg-$1"
     else
         echo "$ROOT/darwin/ffmpeg"
@@ -171,6 +178,7 @@ PLIST
             echo "错误：找不到 ${ffmpeg_src}，请把 macOS 版 ffmpeg/ffprobe 放进去" >&2
             exit 1
         fi
+        echo "ffmpeg 来源: ${ffmpeg_src}"
         mkdir -p "$macos_dir/ffmpeg"
         local tool
         for tool in ffmpeg ffprobe; do
@@ -196,9 +204,18 @@ PLIST
             *)
                 echo "警告：包内 ffmpeg 的架构（${ffmpeg_archs}）与程序架构（${want_arch}）不一致。" >&2
                 echo "      Apple 芯片上会提示安装 Rosetta 才能转码；想彻底原生，请把 ${want_arch} 版的" >&2
-                echo "      ffmpeg/ffprobe 放到 darwin/ffmpeg-$arch/ 目录后重新编译。" >&2
+                echo "      ffmpeg/ffprobe 放到 darwin/${want_arch}/ffmpeg/ 目录后重新编译。" >&2
                 ;;
         esac
+    fi
+
+    # Apple 芯片只认“有签名”的二进制，没签名会被系统直接杀掉；
+    # 这里把包内的两个工具单独签一遍 ad-hoc（Intel 版签不签都能跑，签了也没坏处）。
+    if [ "$NO_FFMPEG" -eq 0 ] && command -v codesign >/dev/null 2>&1; then
+        codesign --force --sign - "$macos_dir/ffmpeg/ffmpeg" "$macos_dir/ffmpeg/ffprobe" 2>&1 |
+            sed 's/^/    /' || {
+            echo "警告：给包内 ffmpeg 签 ad-hoc 签名失败，Apple 芯片上可能提示无法运行。" >&2
+        }
     fi
 
     # 没有开发者证书也能跑：用 ad-hoc 签名（--sign -）。

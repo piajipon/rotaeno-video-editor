@@ -470,15 +470,25 @@ build/Rotaeno视频编辑器-macOS-x86_64-v1.0.0.zip
 
 ### 8.5 关于 ffmpeg
 
-程序需要完整版 ffmpeg（仓库里 `windows\ffmpeg\`、`darwin\ffmpeg\` 各放了一份）。
+程序需要完整版 ffmpeg。仓库里按平台/架构各放了一份：
+
+| 目录 | 用途 |
+| --- | --- |
+| `windows\ffmpeg\` | Windows 发布包 |
+| `darwin\x86_64\ffmpeg\` | macOS Intel 包（`--arch=x86_64`） |
+| `darwin\arm64\ffmpeg\` | macOS Apple 芯片包（`--arch=arm64`） |
+
+`build.sh` 打包时按目标架构自动从对应的目录取，**两个 mac 包里带的是各自架构的原生 ffmpeg**，
+Apple 芯片用户不再需要装 Rosetta。
+
 它必须支持：
 
-* 滤镜 `crop`、`hstack`、`vstack`（解析四角色块）
+* 滤镜 `crop`、`hstack`、`vstack`（解析四角色块）、`zscale` + `tonemap`（HDR 还原）
 * 输入/输出 `rawvideo`、`image2pipe`、`s16le`
 * 编码器 `libx264`、`aac`
 
-查找顺序：`<exe 目录>/ffmpeg/` → `<当前目录>/ffmpeg/` → `<当前目录>/windows|darwin/ffmpeg/` → 系统 `PATH`。
-`build.ps1` / `build.sh` 复制完会自动检查滤镜和编码器是否齐全。
+运行时查找顺序：`<exe 目录>/ffmpeg/` → `<当前目录>/ffmpeg/` → `<当前目录>/windows|darwin/<架构>/ffmpeg/` → 系统 `PATH`。
+`build.ps1` / `build.sh` 复制完会打印 ffmpeg 版本和架构，架构和程序不一致时会警告。
 
 ---
 
@@ -527,6 +537,15 @@ go test -run TestExtractTTF -v                 # .ttc 字体集合抽取
 **Q：程序启动时弹窗说“无法运行 ffmpeg”？**
 把完整的 `ffmpeg`、`ffprobe` 放进可执行文件同级的 `ffmpeg` 目录。
 启动时程序会把实际使用的 ffmpeg 路径和版本写进日志，可以先看日志确认。
+
+* **Windows**：确认 `ffmpeg\` 里是 `ffmpeg.exe`、`ffprobe.exe`。
+* **macOS**：包里的 ffmpeg 是**按架构各带一份**的（`--arch=arm64` 的包带 arm64 版）。
+  如果仍然报这个错，多半是：
+  1. 用第三方解压工具解压丢了执行权限 —— 终端执行
+     `chmod +x "/Applications/Rotaeno视频编辑器.app/Contents/MacOS/ffmpeg/"*`；
+  2. 包被换过/被人动过 —— 重新解压一份发布包；
+  3. 用的是**旧版本**的 arm64 包（那时候包里带的是 Intel 版 ffmpeg），需要 Rosetta 2：
+     `softwareupdate --install-rosetta --agree-to-license`，或换成新版发布包。
 
 **Q：界面上的中文全是方块？**
 没找到中文字体。把任意中文 `.ttf` 改名为 `font.ttf` 放到可执行文件旁边（优先生效），
