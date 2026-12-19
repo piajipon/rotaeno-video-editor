@@ -419,6 +419,13 @@ Rotaeno视频编辑器\
 
 > 发布包从一个临时目录“干净地”拼出来，不会带 `rotaeno_editer.log`、`启动失败.txt`、
 > 本机视频路径，也不会带用不到的 `ffplay.exe`。
+>
+> **exe 没有数字签名**：个人项目没有购买代码签名证书，所以用户第一次运行系统会提示
+> “无法验证发布者 / 未知发布者”，macOS 上则会提示“无法验证开发者”。这是系统行为，
+> 代码层面消不掉；`使用说明.txt` 的“情况 2”给了不吓人的操作办法
+> （解压前右键压缩包 → 属性 → 解除锁定，之后就不再提示）。
+> 要做到完全无提示，只能给 exe 做 Authenticode 签名（`.pfx` 证书 + `signtool` /
+> `Set-AuthenticodeSignature`），需要时可以把签名步骤接进 `build.ps1` 和流水线。
 
 ```bat
 build.bat -NoZip        REM 编译 + 复制 ffmpeg，但不打包
@@ -513,23 +520,24 @@ Apple 芯片用户不再需要装 Rosetta。
 
 ## 9. 测试
 
+**仓库里不带任何视频素材**，所以测试全部是“不需要视频”的：界面构建、配置迁移、
+HDR 滤镜字符串、字体抽取、CI 配置校验，以及渲染一帧没有视频时的画面。
+
 ```bash
-go test ./...                                  # 全部
-go test -run TestBuildUI -v                    # 无头验证界面能构建、增删音频环、锁定解禁
-go test -run TestCapturePanels -v              # 用软件渲染器把六个配置面板画成 png，检查排版
-go test -run TestDegreeData -v                 # 验证时间戳与四角角度都解析出来且平滑
-go test -run TestReadingProgressAdvances -v    # 解析进度必须逐步推进，不能卡在 0
-go test -run TestRenderNoVideo -v              # 未加载视频时也要能画出背景和圆环
-go test -run TestRenderFrames -v               # 渲染若干帧到 %ROTAENO_TEST_OUT%，人工看效果
-go test -run TestRenderVariants -v             # 各种配置组合（自动缩放/柱形/36 段/图片背景）
-go test -run TestOutputShort -v                # 输出前 90 帧，验证编码链路
-go test -run TestOutputVFRExact -v             # 可变帧率输出：逐帧比对输出与源视频的显示时间
-go test -run TestExtractTTF -v                 # .ttc 字体集合抽取
+go test ./...                              # 全部（约 3 秒）
+go test -run TestBuildUI -v                # 无头验证界面能构建、增删音频环、锁定解禁
+go test -run TestCapturePanels -v          # 用软件渲染器把各配置面板画成 png，检查排版
+go test -run TestRenderNoVideo -v          # 未加载视频时也要能画出背景和圆环
+go test -run TestBuildHDRFilter -v         # HDR 还原的 ffmpeg 滤镜字符串
+go test -run TestHDRStatusText -v          # "HDR还原"页签顶部的说明文字
+go test -run TestExtractTTFFace -v         # .ttc 字体集合抽取
+go test -run TestVersionSingleSource -v    # 版本号只写在 VERSION 文件里
 ```
 
-测试需要目录里存在 `Stargazer.mp4`（`TestVFRVideoFrame`、`TestOutputRotated` 还需要
-`enginStart.mp4`——一段竖屏录制、用来验证“旋转原视频”），输出目录用环境变量
-`ROTAENO_TEST_OUT` 指定。整段输出测试需要 `ROTAENO_FULL_OUTPUT=1`。
+> 以前有依赖 `Stargazer.mp4` / `enginStart.mp4` 的渲染、输出、可变帧率测试。
+> 那些素材有好几百 MB、没法随仓库分发，缺文件时只能 skip，收益不大，已经从仓库移除。
+> 需要验证输出链路时，手动拿一段录屏在界面里跑一次即可。
+> 测试的临时文件都写到 `ROTAENO_TEST_OUT`（默认系统临时目录）。
 
 ---
 

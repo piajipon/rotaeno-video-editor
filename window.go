@@ -1238,6 +1238,9 @@ func (w *RotaenoEditerWindow) selectOutput() {
 		path := writer.URI().Path()
 		writer.Close()
 		if !strings.HasSuffix(strings.ToLower(path), ".mp4") {
+			// Fyne 的保存对话框会先按用户填的名字建一个空文件（0 字节）；
+			// 真正要写的是加了 .mp4 的那个路径，把这个空文件删掉，免得留下一个大小 0 的残留
+			os.Remove(path)
 			path += ".mp4"
 		}
 		w.config.OutputFile = path

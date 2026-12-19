@@ -1,13 +1,12 @@
 package main
 
-// 本文件验证 HDR → SDR 的滤镜构造与真实效果。
+// 本文件验证 HDR → SDR 的滤镜构造与界面提示（不依赖视频文件）。
 //
 // 背景：HDR（PQ/HLG）画面如果直接按 SDR 解释，整体会被压暗，
 // 四角色块也跟着变暗，那个取角度的 128 阈值就判断不出来了 —— 旋转矫正随之失效。
-// 这里既检查滤镜串拼得对不对，也在有 HDR 测试视频时真跑一遍，确认色块能读回来。
+// 这里检查滤镜串拼得对不对，以及面板顶部的说明文字。
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -60,70 +59,6 @@ func TestBuildHDRFilter(t *testing.T) {
 	if strings.Contains(direct, "tonemap=") {
 		t.Fatalf("直接映射不应该加 tonemap：%s", direct)
 	}
-}
-
-// TestHDRVideo 用真实的 HDR 视频验证：还原之后四角色块的色值能回到 128 以上，
-// 从而重新解析出旋转角度。没有 HDR 测试视频时跳过（它不在仓库里）。
-func TestHDRVideo(t *testing.T) {
-	const video = "HDR视频2.mp4"
-	if _, err := os.Stat(video); err != nil {
-		t.Skip("缺少 HDR视频2.mp4（需要手动放到项目目录）")
-	}
-	newLog := NewLog(filepath.Join(testOutDir(), "test.log"), INFO)
-
-	// 第一遍：假装 ffmpeg 不支持 HDR 转换，相当于“没做适配”的样子
-	ffmpegSupportsHDR = false
-	plain := NewRotaenoVideoManager(defaultVideoConfig(), newLog)
-	if err := plain.InitVideo(video); err != nil {
-		t.Fatalf("加载视频失败: %s", err)
-	}
-	waitReading(t, plain)
-	plainNonZero, plainTotal := countNonZeroDegrees(plain)
-	plain.Stop()
-	t.Logf("不做还原：非零角度 %d / %d 帧", plainNonZero, plainTotal)
-
-	// 第二遍：正常开启 HDR 还原
-	ffmpegSupportsHDR = true
-	defer func() { ffmpegSupportsHDR = false }()
-	m := NewRotaenoVideoManager(defaultVideoConfig(), newLog)
-	if err := m.InitVideo(video); err != nil {
-		t.Fatalf("加载视频失败: %s", err)
-	}
-	defer m.Stop()
-	waitReading(t, m)
-
-	m.mutex.Lock()
-	transfer := m.meta.HDRTransfer
-	peak := m.meta.HDRPeak
-	m.mutex.Unlock()
-	nonZero, total := countNonZeroDegrees(m)
-	t.Logf("HDR 还原后：非零角度 %d / %d 帧（识别到 %s，峰值 %.0f nits）", nonZero, total, transfer, peak)
-
-	if transfer == "" {
-		t.Fatal("这个视频应该能被识别成 HDR（传输函数 PQ/HLG）")
-	}
-	if peak <= 0 {
-		t.Fatal("没能从 mp4 里读出峰值亮度")
-	}
-	if nonZero <= plainNonZero {
-		t.Fatalf("HDR 还原没有改善角度识别：%d（还原后）<= %d（还原前）", nonZero, plainNonZero)
-	}
-	if nonZero < total/2 {
-		t.Fatalf("HDR 还原后角度仍然读不出来：只有 %d / %d 帧非零", nonZero, total)
-	}
-}
-
-// countNonZeroDegrees 统计解析出的角度里有多少帧是“真的在转”
-func countNonZeroDegrees(m *RotaenoVideoManager) (int, int) {
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
-	count := 0
-	for _, degree := range m.degrees {
-		if degree > degreeEpsilon {
-			count++
-		}
-	}
-	return count, len(m.degrees)
 }
 
 // TestHDRStatusText 验证「HDR还原」那一系列顶部的说明文字：
