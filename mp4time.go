@@ -316,6 +316,18 @@ func patchMP4VideoTimes(path string, edges []float64) error {
 		deltas = append(deltas, uint32(delta))
 		previous += delta
 	}
+	// 时间表（stts）的条目数必须和实际样本数（stsz）一致，否则播放器算帧时间会整体错位。
+	// 正常情况下两者相等；万一解码出的帧比时间列表少（容器里多了被丢掉的帧），
+	// 这里按真实样本数截断，宁可少写一个结尾时长，也不能让整个文件的时间基乱掉。
+	if stsz := findChild(stbl, "stsz"); stsz != nil && len(stsz.payload) >= 12 {
+		if samples := int(binary.BigEndian.Uint32(stsz.payload[8:12])); samples > 0 && samples < len(deltas) {
+			deltas = deltas[:samples]
+			previous = 0
+			for _, delta := range deltas {
+				previous += int64(delta)
+			}
+		}
+	}
 	stts.payload = buildStts(deltas)
 
 	// 编码时用的是 -bf 0，理论上不会有 ctts；万一有就丢掉，让显示时间完全由 stts 决定

@@ -739,7 +739,12 @@ func (m *RotaenoVideoManager) readTimestamps() {
 // readPacketTimestamps 用 packet 的 pts 一次性拿到所有帧的时间。
 // mp4/h264 这类容器里一个 packet 正好对应一帧，packet 的 pts 就是该帧的显示时间，
 // 但 packet 是按解码顺序排列的（有 B 帧时不单调），所以拿到后要排序。
-// 帧数和容器给出的 nb_frames 对不上时返回 false，交给逐帧解析兜底。
+//
+// 注意：带 edit list 的文件（剪辑/录屏软件常见）里会有一部分 packet 被标成“不显示”
+// （flags 里的 D）——比如开头的几十帧预卷、或者末尾多出来的一帧。ffmpeg 解码时
+// 根本不会输出它们，时间列表里必须一起跳过，否则后面的每一帧时间都会整体错位
+// （表现为画面比声音慢半拍到半秒多，而且越往后面越明显）。
+// 数量对不上时返回 false，交给逐帧解析兜底。
 func (m *RotaenoVideoManager) readPacketTimestamps() bool {
 	if m.meta.NbFrames <= 0 {
 		return false
@@ -749,8 +754,8 @@ func (m *RotaenoVideoManager) readPacketTimestamps() bool {
 		ffprobePath(),
 		"-v", "error",
 		"-select_streams", "v:0",
-		"-show_entries", "packet=pts_time",
-		"-of", "default=noprint_wrappers=1:nokey=1",
+		"-show_entries", "packet=pts_time,flags",
+		"-of", "csv=p=0",
 		m.filePath,
 	)
 	hideCommandWindow(cmd)
@@ -766,13 +771,19 @@ func (m *RotaenoVideoManager) readPacketTimestamps() bool {
 		return false
 	}
 	times := make([]float64, 0, m.meta.NbFrames)
+	discarded := 0
 	scanner := bufio.NewScanner(stdout)
 	for scanner.Scan() {
-		text := strings.TrimSpace(scanner.Text())
-		if text == "" || text == "N/A" {
+		fields := strings.Split(strings.TrimSpace(scanner.Text()), ",")
+		if len(fields) < 2 {
 			continue
 		}
-		value, err := strconv.ParseFloat(text, 64)
+		if strings.Contains(fields[1], "D") {
+			// 被 edit list 标记为不显示的帧，解码时不会出来
+			discarded++
+			continue
+		}
+		value, err := strconv.ParseFloat(fields[0], 64)
 		if err != nil {
 			continue
 		}
@@ -782,16 +793,25 @@ func (m *RotaenoVideoManager) readPacketTimestamps() bool {
 	if m.stopRequested() {
 		return true
 	}
-	if len(times) != m.meta.NbFrames {
-		m.log.Warn("packet count %d != nb_frames %d, fallback to frame scan", len(times), m.meta.NbFrames)
+	if len(times)+discarded != m.meta.NbFrames {
+		m.log.Warn("packet count %d + discarded %d != nb_frames %d, fallback to frame scan",
+			len(times), discarded, m.meta.NbFrames)
 		return false
 	}
 	sort.Float64s(times)
+	if len(times) == 0 {
+		m.log.Warn("no displayed packet, fallback to frame scan")
+		return false
+	}
 	m.mutex.Lock()
 	m.times = append(m.times, times...)
+	// 容器里的 nb_frames 把那些“不显示”的预卷帧也算进去了，真正的帧数是过滤后的数量。
+	// 这里不改正的话，后面补齐时间戳、进度、输出帧数都会按错的数量来，时间表会再次错位。
+	m.meta.FrameCount = len(times)
 	m.updateReadFrameLocked()
 	m.mutex.Unlock()
-	m.log.Info("read %d frame timestamps from packets in %v", len(times), time.Since(start))
+	m.log.Info("read %d frame timestamps from packets in %v (discarded %d)",
+		len(times), time.Since(start), discarded)
 	return true
 }
 
@@ -844,6 +864,12 @@ func (m *RotaenoVideoManager) readFrameTimestamps() {
 	if err := cmd.Wait(); err != nil {
 		m.log.Warn("ffprobe for time end with error: %s, stderr: %s", err.Error(), stderr.String())
 	}
+	// 逐帧扫出来的数量才是真正能解码出来的帧数（容器写的 nb_frames 可能偏大）
+	m.mutex.Lock()
+	if len(m.times) > 0 {
+		m.meta.FrameCount = len(m.times)
+	}
+	m.mutex.Unlock()
 	m.log.Info("frame scan finished in %v", time.Since(start))
 }
 
