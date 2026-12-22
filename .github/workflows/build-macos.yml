@@ -7,9 +7,11 @@ name: 构建 macOS 发布包
 #   所以 macOS 包放在 GitHub Actions 的 macOS 机器上编译（对公开仓库免费），
 #   把 Gitee 仓库镜像一份到 GitHub 即可自动出包。
 #
-# 只用一台 macOS 机器、一条命令出两个包：
+# 只用一台 macOS 机器、一条命令出全部包：
 #   macOS 的系统 SDK 同时包含 arm64 和 x86_64，Go 交叉编译没问题，
-#   build.sh --arch=both 会分别编译并各打一个 zip。
+#   build.sh --arch=both 会分别编译两个架构，每个架构再打两个 zip：
+#     Rotaeno视频编辑器-macOS-<架构>-v<版本>.zip            完整版（带 ffmpeg / ffprobe / ffplay）
+#     Rotaeno视频编辑器-macOS-<架构>-v<版本>-noffmpeg.zip   精简版（不带 ffmpeg 工具）
 #   这样就不依赖“某台特定架构的 runner”（那种写法容易碰到
 #   The configuration 'macos-14-arm64-us-default' is not supported 之类的报错）。
 
@@ -39,7 +41,7 @@ jobs:
       # 先编 x86_64 再编 arm64（build.sh --arch=both 的顺序）。
       # 万一某个架构编不出来，另一个的 zip 已经躺在 build/ 里了，
       # 下面的上传步骤仍然会把它传上去，不至于一个包都没有。
-      - name: 编译并打包（x86_64 + arm64）
+      - name: 编译并打包（x86_64 + arm64，各出完整版和精简版）
         id: build
         continue-on-error: true
         run: |

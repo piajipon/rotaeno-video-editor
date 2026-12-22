@@ -19,6 +19,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -113,6 +114,17 @@ type RotaenoEditerWindow struct {
 	// 正在重新解析（已经点了确定/换了旋转，但 InitVideo 还在探测），
 	// 这段窗口也要算“读取中”，控件不能放开
 	startingRead bool
+
+	// 背景视频、时间线相关的控件
+	labelSelectedBgVideo *widget.Label
+	buttonSelectBgVideo  *widget.Button
+	buttonAlignGuide     *widget.Button
+	entryVideoOffset     *widget.Entry
+	selectTimeline       *widget.Select
+	checkBgVideo         *widget.Check
+	// 预览（需求 9）
+	buttonPreview   *widget.Button
+	progressPreview *widget.ProgressBar
 }
 
 // addEditable 登记一个需要在输出期间锁定的控件
@@ -519,6 +531,13 @@ func (w *RotaenoEditerWindow) buildVideoPanel() {
 	// 解析进度条：解析期间显示，解析完成后隐藏
 	w.progressReading = widget.NewProgressBar()
 	w.progressReading.Hide()
+	// 预览：主视频加载完之后才能点（在解析进度回调里开启）
+	w.buttonPreview = widget.NewButton("预览", func() {
+		w.openPreviewDialog()
+	})
+	w.buttonPreview.Disable()
+	w.progressPreview = widget.NewProgressBar()
+	w.progressPreview.Hide()
 
 	timeRow := container.NewBorder(nil, nil, w.labelCurrentTime, w.labelTotalTime)
 	frameRow := container.NewHBox(w.labelCurrentFrame, widget.NewLabel("/"), w.labelTotalFrame, w.labelReadingStatus)
@@ -527,7 +546,8 @@ func (w *RotaenoEditerWindow) buildVideoPanel() {
 		container.NewVBox(
 			container.NewBorder(timeRow, frameRow, w.buttonLeft, w.buttonRight, w.sliderFrame),
 			w.progressReading,
-			w.labelOutputStatus,
+			w.progressPreview,
+			container.NewHBox(w.buttonPreview, w.labelOutputStatus),
 		),
 		nil, nil,
 		w.videoImage,
@@ -559,24 +579,42 @@ func (w *RotaenoEditerWindow) buildVideoSettings() *fyne.Container {
 	// 未加载视频时不显示文件名（配置文件里记住的路径只用来做文件对话框的默认目录）
 	w.labelSelectedVideo = widget.NewLabel("")
 
-	shrinkRow, shrinkEntry := w.numberRow("自动缩放时长：", func() float64 {
+	shrinkRow, shrinkEntry := w.numberRow("自动缩放 / 淡化时长：", func() float64 {
 		return cfg.VideoConfig.ShrinkTime
 	}, func(value float64) {
 		cfg.VideoConfig.ShrinkTime = value
 		w.applyConfig()
 	}, 0, 30, "s")
-	if !cfg.VideoConfig.Shrink {
-		shrinkEntry.Disable()
-	}
-	shrinkCheck := w.checkBox("视频开头结尾自动缩放", cfg.VideoConfig.Shrink, func(checked bool) {
-		cfg.VideoConfig.Shrink = checked
-		if checked {
+	// 自动缩放和自动淡化互斥，共用上面这一个时长；两个都不开时禁用时长输入
+	syncEdgeDuration := func() {
+		if cfg.VideoConfig.Shrink || cfg.VideoConfig.Fade {
 			w.enableIfUnlocked(shrinkEntry)
 		} else {
 			shrinkEntry.Disable()
 		}
+	}
+	var fadeCheck *widget.Check
+	shrinkCheck := w.checkBox("视频开头结尾自动缩放", cfg.VideoConfig.Shrink, func(checked bool) {
+		cfg.VideoConfig.Shrink = checked
+		if checked && cfg.VideoConfig.Fade {
+			cfg.VideoConfig.Fade = false
+			fadeCheck.Checked = false
+			fadeCheck.Refresh()
+		}
+		syncEdgeDuration()
 		w.applyConfig()
 	})
+	fadeCheck = w.checkBox("视频开头结尾自动淡化", cfg.VideoConfig.Fade, func(checked bool) {
+		cfg.VideoConfig.Fade = checked
+		if checked && cfg.VideoConfig.Shrink {
+			cfg.VideoConfig.Shrink = false
+			shrinkCheck.Checked = false
+			shrinkCheck.Refresh()
+		}
+		syncEdgeDuration()
+		w.applyConfig()
+	})
+	syncEdgeDuration()
 	// 原视频旋转：一次性单选，不是可叠加的操作
 	rotateSelect := widget.NewSelect(videoRotateNames, nil)
 	rotateSelect.OnChanged = func(selected string) {
@@ -634,6 +672,24 @@ func (w *RotaenoEditerWindow) buildVideoSettings() *fyne.Container {
 		cfg.VideoConfig.A = uint8(value)
 		w.applyConfig()
 	}, 0, 255, "(0-255)")
+	volumeRow, _ := w.numberRow("主视频音量：", func() float64 {
+		return cfg.VideoConfig.Volume * 100
+	}, func(value float64) {
+		cfg.VideoConfig.Volume = value / 100
+		w.applyConfig()
+	}, 0, 200, "%")
+	centerXRow, _ := w.numberRow("中心点偏移 X：", func() float64 {
+		return cfg.VideoConfig.CenterX
+	}, func(value float64) {
+		cfg.VideoConfig.CenterX = value
+		w.applyConfig()
+	}, -100000, 100000, "px")
+	centerYRow, _ := w.numberRow("中心点偏移 Y：", func() float64 {
+		return cfg.VideoConfig.CenterY
+	}, func(value float64) {
+		cfg.VideoConfig.CenterY = value
+		w.applyConfig()
+	}, -100000, 100000, "px")
 
 	return container.NewVBox(
 		widthRow,
@@ -643,7 +699,11 @@ func (w *RotaenoEditerWindow) buildVideoSettings() *fyne.Container {
 		rotateSelect,
 		scaleRow,
 		alphaRow,
+		volumeRow,
+		centerXRow,
+		centerYRow,
 		shrinkCheck,
+		fadeCheck,
 		shrinkRow,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("裁切", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -725,8 +785,8 @@ func (w *RotaenoEditerWindow) buildHDRSettings() *fyne.Container {
 }
 
 // buildBackgroundSettings 构建“背景设置”面板。
-// 背景固定是「一层纯色底 + 可选的一张背景图叠在上面」，
-// 纯色底不提供透明度（最终视频没有透明通道），背景图可以单独调透明度和缩放方式。
+// 纯色底不提供透明度（最终视频没有透明通道），背景图 / 背景视频可以单独调透明度和缩放方式。
+// 背景图与背景视频互斥（也可以都不选）；透明度、填充方式、平移、缩放这些参数两者共用。
 func (w *RotaenoEditerWindow) buildBackgroundSettings() *fyne.Container {
 	cfg := &w.config.VideoConfig
 	// 纯色底只需要 RGB，A 恒为 255
@@ -744,8 +804,14 @@ func (w *RotaenoEditerWindow) buildBackgroundSettings() *fyne.Container {
 		w.selectBackgroundPicture()
 	})
 	w.addEditable(w.buttonSelectPic)
+	// 背景视频和主视频一样：启动时不自动加载上一次的，选过之后才显示文件名
+	w.labelSelectedBgVideo = widget.NewLabel("")
+	w.buttonSelectBgVideo = widget.NewButton("选择背景视频", func() {
+		w.selectBackgroundVideo()
+	})
+	w.addEditable(w.buttonSelectBgVideo)
 
-	alphaRow, alphaEntry := w.numberRow("背景图透明度：", func() float64 {
+	alphaRow, alphaEntry := w.numberRow("背景透明度：", func() float64 {
 		return float64(cfg.BackgroundConfig.ImageAlpha)
 	}, func(value float64) {
 		cfg.BackgroundConfig.ImageAlpha = uint8(value)
@@ -770,6 +836,24 @@ func (w *RotaenoEditerWindow) buildBackgroundSettings() *fyne.Container {
 		w.applyConfig()
 	}, 0.01, 500, "")
 
+	offsetRow, offsetEntry := w.numberRow("视频偏移：", func() float64 {
+		return cfg.BackgroundConfig.VideoOffset
+	}, func(value float64) {
+		cfg.BackgroundConfig.VideoOffset = value
+		w.applyConfig()
+	}, -100000, 100000, "s")
+	w.entryVideoOffset = offsetEntry
+	w.buttonAlignGuide = widget.NewButton("对齐向导", func() {
+		w.openAlignGuide()
+	})
+	w.addEditable(w.buttonAlignGuide)
+	bgVolumeRow, bgVolumeEntry := w.numberRow("背景视频音量：", func() float64 {
+		return cfg.BackgroundConfig.VideoVolume * 100
+	}, func(value float64) {
+		cfg.BackgroundConfig.VideoVolume = value / 100
+		w.applyConfig()
+	}, 0, 200, "%")
+
 	// 只有“手动调整”时才能改偏移与倍率
 	setFreeEnabled := func(enabled bool) {
 		for _, entry := range []*widget.Entry{xEntry, yEntry, scaleEntry} {
@@ -793,26 +877,105 @@ func (w *RotaenoEditerWindow) buildBackgroundSettings() *fyne.Container {
 	}
 	w.addEditable(fillSelect)
 
-	// 背景图相关的控件统一启用/禁用
-	setImageEnabled := func(enabled bool) {
-		if enabled {
+	// 时间线以哪个视频为准（没加载的那个会被忽略，实际按已加载的视频来）
+	timelineSelect := widget.NewSelect([]string{"以主视频为准", "以背景视频为准"}, nil)
+	timelineSelect.Selected = "以主视频为准"
+	timelineSelect.OnChanged = func(selected string) {
+		from := 0
+		if selected == "以背景视频为准" {
+			from = 1
+		}
+		if cfg.BackgroundConfig.TimelineFrom == from {
+			return
+		}
+		cfg.BackgroundConfig.TimelineFrom = from
+		w.applyConfig()
+	}
+	if cfg.BackgroundConfig.TimelineFrom == 1 {
+		timelineSelect.Selected = "以背景视频为准"
+	}
+	w.selectTimeline = timelineSelect
+	w.addEditable(timelineSelect)
+
+	// 背景层（图片或视频）相关的控件统一启用/禁用
+	syncBackgroundEnabled := func() {
+		imageOn := cfg.BackgroundConfig.ImageEnable
+		videoOn := cfg.BackgroundConfig.VideoEnable
+		if imageOn {
 			w.enableIfUnlocked(w.buttonSelectPic)
+		} else {
+			w.buttonSelectPic.Disable()
+		}
+		for _, entry := range []*widget.Entry{offsetEntry, bgVolumeEntry} {
+			if videoOn {
+				w.enableIfUnlocked(entry)
+			} else {
+				entry.Disable()
+			}
+		}
+		if videoOn {
+			w.enableIfUnlocked(w.buttonSelectBgVideo)
+			w.enableIfUnlocked(w.buttonAlignGuide)
+		} else {
+			w.buttonSelectBgVideo.Disable()
+			w.buttonAlignGuide.Disable()
+		}
+		if imageOn || videoOn {
 			w.enableIfUnlocked(fillSelect)
 			w.enableIfUnlocked(alphaEntry)
 			setFreeEnabled(cfg.BackgroundConfig.FillMode == BackGroundFillModeFree)
 		} else {
-			w.buttonSelectPic.Disable()
 			fillSelect.Disable()
 			alphaEntry.Disable()
 			setFreeEnabled(false)
 		}
 	}
 
-	imageCheck := w.checkBox("启用背景图（叠在纯色底上面）", cfg.BackgroundConfig.ImageEnable, func(checked bool) {
+	// 先建好两个复选框（这时 OnChanged 还是 nil），再把回调挂上：
+	// 回调里会去改对方的勾选状态，必须两个控件都已经存在
+	imageCheck := w.checkBox("启用背景图（叠在纯色底上面）", cfg.BackgroundConfig.ImageEnable, nil)
+	w.checkBgVideo = w.checkBox("启用背景视频（叠在纯色底上面）", cfg.BackgroundConfig.VideoEnable, nil)
+	imageCheck.OnChanged = func(checked bool) {
 		cfg.BackgroundConfig.ImageEnable = checked
-		setImageEnabled(checked)
+		if checked {
+			// 图片和视频互斥
+			if cfg.BackgroundConfig.VideoEnable {
+				cfg.BackgroundConfig.VideoEnable = false
+				w.checkBgVideo.Checked = false
+				w.checkBgVideo.Refresh()
+			}
+			// 以背景视频为准时改选图片 → 自动回到以主视频为准（时间线会重建）
+			if cfg.BackgroundConfig.TimelineFrom == 1 {
+				cfg.BackgroundConfig.TimelineFrom = 0
+				w.selectTimeline.Selected = "以主视频为准"
+				w.selectTimeline.Refresh()
+			}
+		}
+		syncBackgroundEnabled()
 		w.applyConfig()
-	})
+	}
+	w.checkBgVideo.OnChanged = func(checked bool) {
+		cfg.BackgroundConfig.VideoEnable = checked
+		if checked {
+			if cfg.BackgroundConfig.ImageEnable {
+				cfg.BackgroundConfig.ImageEnable = false
+				imageCheck.Checked = false
+				imageCheck.Refresh()
+			}
+		} else if cfg.BackgroundConfig.TimelineFrom == 1 {
+			// 取消启用背景视频后自动回到以主视频为准
+			cfg.BackgroundConfig.TimelineFrom = 0
+			w.selectTimeline.Selected = "以主视频为准"
+			w.selectTimeline.Refresh()
+		}
+		syncBackgroundEnabled()
+		w.applyConfig()
+	}
+	// 先把界面状态和配置对齐，再挂回调（checkBox 创建时 SetChecked 会触发一次回调）
+	imageCheck.Checked = cfg.BackgroundConfig.ImageEnable
+	w.checkBgVideo.Checked = cfg.BackgroundConfig.VideoEnable
+	imageCheck.Refresh()
+	w.checkBgVideo.Refresh()
 
 	content := []fyne.CanvasObject{
 		widget.NewLabel("纯色底颜色："),
@@ -822,8 +985,17 @@ func (w *RotaenoEditerWindow) buildBackgroundSettings() *fyne.Container {
 		widget.NewSeparator(),
 		imageCheck,
 		container.NewHBox(w.buttonSelectPic, w.labelSelectedPic),
+		w.checkBgVideo,
+		container.NewHBox(w.buttonSelectBgVideo, w.labelSelectedBgVideo),
+		offsetRow,
+		w.buttonAlignGuide,
+		bgVolumeRow,
+		widget.NewSeparator(),
+		widget.NewLabel("时间线（输出时长和帧率）以哪个视频为准："),
+		timelineSelect,
+		widget.NewSeparator(),
 		alphaRow,
-		widget.NewLabel("背景图缩放方式："),
+		widget.NewLabel("背景缩放方式："),
 		fillSelect,
 		xRow,
 		yRow,
@@ -834,7 +1006,7 @@ func (w *RotaenoEditerWindow) buildBackgroundSettings() *fyne.Container {
 	if int(cfg.BackgroundConfig.FillMode) >= 0 && int(cfg.BackgroundConfig.FillMode) < len(backgroundFillModeNames) {
 		fillSelect.SetSelectedIndex(int(cfg.BackgroundConfig.FillMode))
 	}
-	setImageEnabled(cfg.BackgroundConfig.ImageEnable)
+	syncBackgroundEnabled()
 	return container.NewVBox(content...)
 }
 
@@ -887,6 +1059,12 @@ func (w *RotaenoEditerWindow) buildTrailSettings() *fyne.Container {
 		cfg.Radius = value
 		w.applyConfig()
 	}, 0, 20000, "px")
+	maxRadiusRow, _ := w.numberRow("最大半径：", func() float64 {
+		return cfg.MaxRadius
+	}, func(value float64) {
+		cfg.MaxRadius = value
+		w.applyConfig()
+	}, 0, 20000, "px")
 	speedRow, _ := w.numberRow("扩散速度：", func() float64 {
 		return cfg.Speed
 	}, func(value float64) {
@@ -909,6 +1087,7 @@ func (w *RotaenoEditerWindow) buildTrailSettings() *fyne.Container {
 			w.applyConfig()
 		}),
 		radiusRow,
+		maxRadiusRow,
 		speedRow,
 		widthRow,
 		widget.NewLabel("颜色（A 为透明度）："),
@@ -1371,6 +1550,7 @@ func (w *RotaenoEditerWindow) startUpdateLoops() {
 						}
 						w.highlightSelectVideo(false)
 						w.enableIfUnlocked(w.buttonOutput)
+						w.enableIfUnlocked(w.buttonPreview)
 					default:
 						percent := 0
 						if info.TotalFrame > 0 {
@@ -1401,13 +1581,28 @@ func (w *RotaenoEditerWindow) startUpdateLoops() {
 						w.videoImage.Refresh()
 					}
 					if !info.Done {
-						w.labelOutputStatus.SetText(fmt.Sprintf("正在输出：%d / %d 帧", info.Frame, info.Total))
+						if info.Preview {
+							w.labelOutputStatus.SetText(fmt.Sprintf("正在生成预览：%d / %d 帧", info.Frame, info.Total))
+							if info.Total > 0 {
+								w.progressPreview.SetValue(float64(info.Frame) / float64(info.Total))
+							}
+						} else {
+							w.labelOutputStatus.SetText(fmt.Sprintf("正在输出：%d / %d 帧", info.Frame, info.Total))
+						}
 						return
 					}
 					w.unlockEdit()
 					w.buttonOutput.SetText("输出视频")
 					w.buttonOutput.Enable()
 					w.labelOutputStatus.SetText(info.Message)
+					if info.Preview {
+						w.progressPreview.Hide()
+						if !info.Aborted && info.Output != "" {
+							// 生成完了：打开窗口循环播放
+							w.playPreview(info.Output)
+						}
+						return
+					}
 					if info.Output != "" {
 						w.config.OutputFile = info.Output
 					}
@@ -1417,4 +1612,241 @@ func (w *RotaenoEditerWindow) startUpdateLoops() {
 			}
 		}
 	}()
+}
+
+// selectBackgroundVideo 选择背景视频（只读每一帧时间，不解码角度也不分析音频）
+func (w *RotaenoEditerWindow) selectBackgroundVideo() {
+	fileOpen := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
+		if err != nil {
+			w.log.Error("open select background video window failed: %s", err.Error())
+			dialog.ShowError(fmt.Errorf("打开窗口失败"), w.window)
+			return
+		}
+		if reader == nil {
+			return
+		}
+		defer reader.Close()
+		path := reader.URI().Path()
+		w.config.VideoConfig.BackgroundConfig.VideoPath = path
+		w.labelSelectedBgVideo.SetText(filepath.Base(path))
+		if err := w.videoManager.SetBackgroundVideo(path); err != nil {
+			w.log.Error("load background video %s failed: %s", path, err.Error())
+			dialog.ShowError(fmt.Errorf("加载背景视频失败：%s", err.Error()), w.window)
+			return
+		}
+		w.applyConfig()
+	}, w.window)
+	fileOpen.SetFilter(storage.NewExtensionFileFilter([]string{".mp4", ".m4a", ".avi", ".wmv", ".mov", ".flv", ".mkv"}))
+	if path := w.config.VideoConfig.BackgroundConfig.VideoPath; path != "" {
+		if defaultDir, err := storage.ListerForURI(storage.NewFileURI(filepath.Dir(path))); err == nil {
+			fileOpen.SetLocation(defaultDir)
+		}
+	}
+	fileOpen.Show()
+}
+
+// openAlignGuide 显示“对齐向导”：左右各显示主视频、背景视频未做任何处理的画面，
+// 各自拖到一个“应该是同一时刻”的帧，点确定后把两帧的时间差填进视频偏移。
+func (w *RotaenoEditerWindow) openAlignGuide() {
+	mainPath := w.config.InputFile
+	bgPath := w.config.VideoConfig.BackgroundConfig.VideoPath
+	if mainPath == "" || bgPath == "" {
+		dialog.ShowInformation("对齐向导", "需要先选择主视频和背景视频。", w.window)
+		return
+	}
+	mainMeta, err := probeVideo(mainPath)
+	if err != nil {
+		dialog.ShowError(fmt.Errorf("读取主视频信息失败：%s", err.Error()), w.window)
+		return
+	}
+	bgMeta, err := probeVideo(bgPath)
+	if err != nil {
+		dialog.ShowError(fmt.Errorf("读取背景视频信息失败：%s", err.Error()), w.window)
+		return
+	}
+	mainTimes := readOnlyTimes(mainPath, mainMeta.NbFrames)
+	bgTimes := readOnlyTimes(bgPath, bgMeta.NbFrames)
+	if len(mainTimes) == 0 || len(bgTimes) == 0 {
+		dialog.ShowError(errors.New("读不到视频帧时间"), w.window)
+		return
+	}
+	mainIndex, bgIndex := 0, 0
+	mainImage := canvas.NewImageFromImage(image.NewRGBA(image.Rect(0, 0, 16, 9)))
+	mainImage.FillMode = canvas.ImageFillContain
+	mainImage.SetMinSize(fyne.NewSize(400, 225))
+	bgImage := canvas.NewImageFromImage(image.NewRGBA(image.Rect(0, 0, 16, 9)))
+	bgImage.FillMode = canvas.ImageFillContain
+	bgImage.SetMinSize(fyne.NewSize(400, 225))
+	mainLabel := widget.NewLabel("")
+	bgLabel := widget.NewLabel("")
+	mainSeq, bgSeq := 0, 0
+	loadMain := func(index int) {
+		mainIndex = index
+		mainLabel.SetText(fmt.Sprintf("第 %d 帧  %.3f 秒", index+1, mainTimes[index]))
+		mainSeq++
+		seq := mainSeq
+		go func() {
+			img, err := decodeRawFrameAt(mainPath, mainTimes[index])
+			fyne.Do(func() {
+				if seq != mainSeq {
+					return // 已经拖到别的位置了，丢弃这次结果
+				}
+				if err != nil {
+					w.log.Error("align guide: %s", err.Error())
+					return
+				}
+				mainImage.Image = img
+				mainImage.Refresh()
+			})
+		}()
+	}
+	loadBg := func(index int) {
+		bgIndex = index
+		bgLabel.SetText(fmt.Sprintf("第 %d 帧  %.3f 秒", index+1, bgTimes[index]))
+		bgSeq++
+		seq := bgSeq
+		go func() {
+			img, err := decodeRawFrameAt(bgPath, bgTimes[index])
+			fyne.Do(func() {
+				if seq != bgSeq {
+					return
+				}
+				if err != nil {
+					w.log.Error("align guide: %s", err.Error())
+					return
+				}
+				bgImage.Image = img
+				bgImage.Refresh()
+			})
+		}()
+	}
+	mainSlider := widget.NewSlider(0, float64(len(mainTimes)-1))
+	mainSlider.Step = 1
+	mainSlider.OnChanged = func(value float64) { loadMain(int(value)) }
+	bgSlider := widget.NewSlider(0, float64(len(bgTimes)-1))
+	bgSlider.Step = 1
+	bgSlider.OnChanged = func(value float64) { loadBg(int(value)) }
+	mainPrev := widget.NewButton("◀ -1帧", func() {
+		if mainSlider.Value > 0 {
+			mainSlider.SetValue(mainSlider.Value - 1)
+		}
+	})
+	mainNext := widget.NewButton("+1帧 ▶", func() {
+		if mainSlider.Value < mainSlider.Max {
+			mainSlider.SetValue(mainSlider.Value + 1)
+		}
+	})
+	mainPrev10 := widget.NewButton("◀ -10帧", func() {
+		if mainSlider.Value > 10 {
+			mainSlider.SetValue(mainSlider.Value - 10)
+		} else {
+			mainSlider.SetValue(0)
+		}
+	})
+	mainNext10 := widget.NewButton("+10帧 ▶", func() {
+		if mainSlider.Value < mainSlider.Max-9 {
+			mainSlider.SetValue(mainSlider.Value + 10)
+		} else {
+			mainSlider.SetValue(mainSlider.Max)
+		}
+	})
+	bgPrev := widget.NewButton("◀ -1帧", func() {
+		if bgSlider.Value > 0 {
+			bgSlider.SetValue(bgSlider.Value - 1)
+		}
+	})
+	bgNext := widget.NewButton("+1帧 ▶", func() {
+		if bgSlider.Value < bgSlider.Max {
+			bgSlider.SetValue(bgSlider.Value + 1)
+		}
+	})
+	bgPrev10 := widget.NewButton("◀ -10帧", func() {
+		if bgSlider.Value > 10 {
+			bgSlider.SetValue(bgSlider.Value - 10)
+		} else {
+			bgSlider.SetValue(0)
+		}
+	})
+	bgNext10 := widget.NewButton("+10帧 ▶", func() {
+		if bgSlider.Value < bgSlider.Max-9 {
+			bgSlider.SetValue(bgSlider.Value + 10)
+		} else {
+			bgSlider.SetValue(bgSlider.Max)
+		}
+	})
+	left := container.NewVBox(widget.NewLabel("主视频（选需要对齐的那一帧）"), mainImage, mainSlider,
+		container.NewHBox(mainPrev10, mainPrev, mainNext, mainNext10, mainLabel))
+	right := container.NewVBox(widget.NewLabel("背景视频（选对应的一帧）"), bgImage, bgSlider,
+		container.NewHBox(bgPrev10, bgPrev, bgNext, bgNext10, bgLabel))
+	content := container.NewHBox(left, right)
+	dialog.NewCustomConfirm("对齐向导", "确定", "取消", content, func(ok bool) {
+		if !ok {
+			return
+		}
+		// 两帧是同一时刻：主视频时间 - 背景视频时间 就是背景视频的偏移
+		offset := mainTimes[mainIndex] - bgTimes[bgIndex]
+		w.config.VideoConfig.BackgroundConfig.VideoOffset = offset
+		w.entryVideoOffset.SetText(strconv.FormatFloat(offset, 'f', -1, 64))
+		w.applyConfig()
+	}, w.window).Show()
+	loadMain(mainIndex)
+	loadBg(bgIndex)
+}
+
+// openPreviewDialog 点击“预览”按钮：让用户填要预览多少秒
+func (w *RotaenoEditerWindow) openPreviewDialog() {
+	entry := widget.NewEntry()
+	entry.SetText("5")
+	content := container.NewVBox(widget.NewLabel("从当前帧开始，预览多少秒？"), entry)
+	dialog.NewCustomConfirm("预览", "确定", "取消", content, func(ok bool) {
+		if !ok {
+			return
+		}
+		seconds, err := strconv.ParseFloat(strings.TrimSpace(entry.Text), 64)
+		if err != nil || seconds <= 0 {
+			dialog.ShowError(errors.New("请输入大于 0 的秒数"), w.window)
+			return
+		}
+		w.startPreview(seconds)
+	}, w.window).Show()
+}
+
+// startPreview 从当前所在帧开始生成预览视频：固定覆盖当前文件夹下的 preview.mp4
+func (w *RotaenoEditerWindow) startPreview(seconds float64) {
+	dir, err := os.Getwd()
+	if err != nil {
+		dialog.ShowError(err, w.window)
+		return
+	}
+	path := filepath.Join(dir, "preview.mp4")
+	startFrame := int(w.sliderFrame.Value)
+	if err := w.videoManager.StartPreview(path, startFrame, seconds); err != nil {
+		dialog.ShowError(fmt.Errorf("无法开始预览：%s", err.Error()), w.window)
+		return
+	}
+	w.lockEdit()
+	w.buttonOutput.SetText("中断输出")
+	w.buttonOutput.Enable()
+	w.labelOutputStatus.SetText("正在生成预览…")
+	w.progressPreview.SetValue(0)
+	w.progressPreview.Show()
+}
+
+// playPreview 预览生成完以后直接用系统默认播放器打开 preview.mp4。
+// 不再弹自己的播放窗口，也不用 ffplay（因此完整版发布包也不需要再带 ffplay 了）。
+func (w *RotaenoEditerWindow) playPreview(path string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		// start 的第一个引号参数是窗口标题，不写的话带引号的路径会被当成标题
+		cmd = exec.Command("cmd", "/c", "start", "", path)
+	case "darwin":
+		cmd = exec.Command("open", path)
+	default:
+		cmd = exec.Command("xdg-open", path)
+	}
+	hideCommandWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		w.log.Error("open preview video failed: %s", err.Error())
+	}
 }

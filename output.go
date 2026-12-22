@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,6 +50,8 @@ type OutputInfo struct {
 	Message string
 	// 输出文件路径
 	Output string
+	// 是否是“预览”输出（只输出一段，界面要按预览的方式处理）
+	Preview bool
 }
 
 // lockedBuffer 是线程安全的字节缓冲，用来收集 ffmpeg 的错误输出
@@ -235,7 +238,53 @@ func (m *RotaenoVideoManager) StartOutput(outputFile string) error {
 	m.outputing = true
 	m.mutex.Unlock()
 	atomic.StoreInt32(&m.outputStop, 0)
-	go m.runOutput(outputFile)
+	go m.runOutput(outputFile, 0, 0, false)
+	return nil
+}
+
+// StartPreview 从时间线的 startFrame（从 1 开始）开始，向后输出 seconds 秒的预览视频。
+// 和正式输出走同一套流程（同样的画面、音量），只是范围限定在 [startFrame, endFrame)，
+// 并且不会超过视频结尾。
+func (m *RotaenoVideoManager) StartPreview(outputFile string, startFrame int, seconds float64) error {
+	m.mutex.Lock()
+	if m.outputing {
+		m.mutex.Unlock()
+		return errors.New("正在输出视频")
+	}
+	finished := m.timesDone && m.degreesDone && (m.audioDone || !m.meta.HasAudio)
+	if !finished {
+		m.mutex.Unlock()
+		return errors.New("主视频还没有加载完")
+	}
+	times := m.times
+	if m.tlFinal && len(m.tlTimes) > 0 {
+		times = m.tlTimes
+	}
+	if len(times) < 2 {
+		m.mutex.Unlock()
+		return errors.New("没有可预览的画面")
+	}
+	if startFrame < 1 {
+		startFrame = 1
+	}
+	if startFrame > len(times) {
+		startFrame = len(times)
+	}
+	endTime := times[startFrame-1] + seconds
+	to := startFrame
+	for to < len(times) && times[to] < endTime {
+		to++
+	}
+	if to <= startFrame {
+		to = startFrame + 1
+		if to > len(times) {
+			to = len(times)
+		}
+	}
+	m.outputing = true
+	m.mutex.Unlock()
+	atomic.StoreInt32(&m.outputStop, 0)
+	go m.runOutput(outputFile, startFrame-1, to, true)
 	return nil
 }
 
@@ -278,8 +327,10 @@ func (m *RotaenoVideoManager) sendOutputFinal(info OutputInfo) {
 	}
 }
 
-// runOutput 是输出流程的主体
-func (m *RotaenoVideoManager) runOutput(outputFile string) {
+// runOutput 是输出流程的主体。
+// fromIndex / toIndex 是时间线上的帧下标范围（左闭右开），toIndex<=fromIndex 表示整段输出；
+// preview 为 true 时这是「预览」输出（只输出开头一段），进度和结束后的处理跟正式输出不同。
+func (m *RotaenoVideoManager) runOutput(outputFile string, fromIndex, toIndex int, preview bool) {
 	defer func() {
 		// 兜底：无论怎么退出都不要卡在“正在输出”状态
 		m.mutex.Lock()
@@ -288,34 +339,84 @@ func (m *RotaenoVideoManager) runOutput(outputFile string) {
 	}()
 
 	m.mutex.Lock()
+	// 输出按照时间线来：以主视频为准时就是主视频的帧；以背景视频为准时是背景视频的帧
 	times := append([]float64(nil), m.times...)
+	if m.tlFinal && len(m.tlTimes) > 0 {
+		times = append([]float64(nil), m.tlTimes...)
+	}
+	fromBg := m.tlFromBg
+	bg := m.bg
+	bgOn := bg != nil && m.config.BackgroundConfig.VideoEnable && m.config.BackgroundConfig.VideoPath == bg.path
 	duration := m.meta.Duration
-	hasAudio := m.meta.HasAudio
+	if fromBg && bg != nil {
+		duration = bg.meta.Duration
+	}
+	hasMainAudio := m.meta.HasAudio
+	hasBgAudio := bg != nil && bg.meta.HasAudio
 	width := m.config.GlobalConfig.Width
 	height := m.config.GlobalConfig.Height
 	inputFile := m.filePath
+	offset := m.config.BackgroundConfig.VideoOffset
+	mainVolume := m.config.VideoConfig.Volume
+	bgVolume := m.config.BackgroundConfig.VideoVolume
+	mainFrames := append([]int(nil), m.tlMain...)
+	bgFrames := append([]int(nil), m.tlBg...)
+	mainTimes := append([]float64(nil), m.times...)
+	steps := make([]string, 0, 2)
+	if hdr := buildHDRFilter(m.config.VideoConfig, m.meta); hdr != "" {
+		steps = append(steps, hdr)
+	}
+	rotate := m.config.VideoConfig.Rotate
+	if filter := rotateFilter(rotate); filter != "" {
+		steps = append(steps, filter)
+	}
+	mainW, mainH := m.meta.Width, m.meta.Height
+	bgW, bgH, bgPath := 0, 0, ""
+	if bg != nil {
+		bgPath = bg.path
+		bgW, bgH = bg.meta.Width, bg.meta.Height
+	}
 	m.mutex.Unlock()
+	if rotate == 90 || rotate == 270 {
+		mainW, mainH = mainH, mainW
+	}
 
+	if toIndex <= fromIndex || toIndex > len(times) {
+		fromIndex, toIndex = 0, len(times)
+	}
 	if duration <= 0 {
 		duration = lastFrameEnd(times)
 	}
-	fps, total, frameEdges := computeOutputTiming(times, duration)
-	m.log.Info("start output: %dx%d fps=%.4f frames=%d variable=%v audio=%v",
-		width, height, fps, total, frameEdges != nil, hasAudio)
+	// 只输出某一段时（预览），时长按这一段的起点/终点算
+	if fromIndex > 0 || toIndex < len(times) {
+		if toIndex < len(times) {
+			duration = times[toIndex] - times[fromIndex]
+		} else {
+			duration = duration - times[fromIndex]
+		}
+	}
+	// computeOutputTiming 假定时间从 0 开始算，所以片段要减掉起点时间
+	segTimes := make([]float64, toIndex-fromIndex)
+	for i := range segTimes {
+		segTimes[i] = times[fromIndex+i] - times[fromIndex]
+	}
+	fps, total, frameEdges := computeOutputTiming(segTimes, duration)
+	m.log.Info("start output: %dx%d fps=%.4f frames=%d variable=%v audio=%v bg=%v fromBg=%v offset=%.3f preview=%v range=%d~%d",
+		width, height, fps, total, frameEdges != nil, hasMainAudio, bgOn, fromBg, offset, preview, fromIndex, toIndex)
 
 	tempDir, err := os.MkdirTemp("", "rotaeno_output")
 	if err != nil {
-		m.sendOutputFinal(OutputInfo{Done: true, Message: "创建临时目录失败: " + err.Error()})
+		m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Message: "创建临时目录失败: " + err.Error()})
 		return
 	}
 	defer os.RemoveAll(tempDir)
 
 	audioPath := ""
-	if hasAudio {
-		audioPath, err = extractAudio(inputFile, tempDir)
+	if hasMainAudio || (bgOn && hasBgAudio) {
+		audioPath, err = m.buildOutputAudio(tempDir, mainVolume, bgVolume, offset, fromBg, duration, times[fromIndex], bgPath, bgOn && hasBgAudio)
 		if err != nil {
-			m.log.Error("extract audio failed: %s", err.Error())
-			m.sendOutputFinal(OutputInfo{Done: true, Message: "提取原始音频失败: " + err.Error()})
+			m.log.Error("build audio failed: %s", err.Error())
+			m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Message: "处理音频失败: " + err.Error()})
 			return
 		}
 	}
@@ -323,73 +424,189 @@ func (m *RotaenoVideoManager) runOutput(outputFile string) {
 	encoder, err := newVideoEncoder(width, height, fps, audioPath, outputFile, frameEdges)
 	if err != nil {
 		m.log.Error("start encoder failed: %s", err.Error())
-		m.sendOutputFinal(OutputInfo{Done: true, Message: "启动编码器失败: " + err.Error()})
+		m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Message: "启动编码器失败: " + err.Error()})
 		return
 	}
 
-	// 按顺序解码原视频，逐帧渲染并写入编码器（每帧只写一次）
+	// 这次输出用到的第一个主视频帧、第一个背景视频帧：解码器直接 -ss 跳到它们所在的时间，
+	// 从中间开始预览时不用把前面的帧全部解码一遍。
+	mainBase, bgBase := -1, -1
+	for k := fromIndex; k < toIndex; k++ {
+		if mainBase < 0 && k < len(mainFrames) && mainFrames[k] >= 0 {
+			mainBase = mainFrames[k]
+		}
+		if bgBase < 0 && k < len(bgFrames) && bgFrames[k] >= 0 {
+			bgBase = bgFrames[k]
+		}
+		if mainBase >= 0 && bgBase >= 0 {
+			break
+		}
+	}
+	// 主视频和背景视频各开一个顺序解码器：时间线里的帧号单调不减，按需向前取帧即可。
+	// 从第 0 帧开始的不加 -ss（和以前完全一样）；要从中间开始才跳。
+	var mainReader *frameReader
+	if mainBase >= 0 {
+		mainSeek := 0.0
+		if mainBase > 0 {
+			mainSeek = mainTimes[mainBase]
+		}
+		mainReader, err = newFrameReader(inputFile, mainW, mainH, strings.Join(steps, ","), mainSeek)
+		if err != nil {
+			encoder.Close(false)
+			m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Message: "读取主视频失败: " + err.Error()})
+			return
+		}
+		defer mainReader.close()
+	}
+	var bgReader *frameReader
+	if bgOn && bgBase >= 0 {
+		bgSeek := 0.0
+		if bgBase > 0 {
+			bgSeek = bg.times[bgBase]
+		}
+		bgReader, err = newFrameReader(bgPath, bgW, bgH, "", bgSeek)
+		if err != nil {
+			encoder.Close(false)
+			m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Message: "读取背景视频失败: " + err.Error()})
+			return
+		}
+		defer bgReader.close()
+	}
+	m.log.Info("seek: mainBase=%d bgBase=%d", mainBase, bgBase)
+
+	// 逐帧渲染并写入编码器（每帧只写一次）
 	written := 0
-	frameIndex := 0
 	aborted := false
 	var writeErr error
-	streamErr := m.streamVideoFrames(func(index int, src *image.RGBA) bool {
+	for k := 0; k < total; k++ {
 		if m.outputStopped() {
 			aborted = true
-			return false
+			break
 		}
-		if index >= total {
-			return false
+		var src, bgSrc *image.RGBA
+		index := fromIndex + k
+		if mainReader != nil && index < len(mainFrames) && mainFrames[index] >= 0 {
+			src = mainReader.frame(mainFrames[index] - mainBase)
 		}
-		frame := index + 1
-		frameIndex = frame
-		img := m.renderFrame(frame, src)
+		if bgReader != nil && index < len(bgFrames) && bgFrames[index] >= 0 {
+			bgSrc = bgReader.frame(bgFrames[index] - bgBase)
+		}
+		img := m.renderFrame(index+1, src, bgSrc)
 		if img == nil {
-			return true
+			continue
 		}
 		if err := encoder.WriteFrame(img); err != nil {
 			writeErr = err
-			return false
+			break
 		}
 		written++
-		m.sendOutputProgress(OutputInfo{Frame: written, Total: total, Image: img})
-		return true
-	})
+		m.sendOutputProgress(OutputInfo{Frame: written, Total: total, Image: img, Preview: preview})
+	}
 
 	if writeErr != nil {
 		encoder.Close(false)
 		m.log.Error("write frame failed: %s", writeErr.Error())
-		m.sendOutputFinal(OutputInfo{Done: true, Frame: written, Total: total, Message: "写入画面失败: " + writeErr.Error()})
-		return
-	}
-	if streamErr != nil {
-		encoder.Close(false)
-		m.sendOutputFinal(OutputInfo{Done: true, Frame: written, Total: total, Message: "读取视频失败: " + streamErr.Error()})
+		m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Frame: written, Total: total, Message: "写入画面失败: " + writeErr.Error()})
 		return
 	}
 	if aborted || m.outputStopped() {
 		encoder.Close(false)
 		m.log.Info("output aborted at frame %d/%d", written, total)
-		m.sendOutputFinal(OutputInfo{Done: true, Frame: written, Total: total, Aborted: true, Message: "输出已中断"})
+		m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Frame: written, Total: total, Aborted: true, Message: "输出已中断"})
 		return
 	}
 	if written == 0 {
 		encoder.Close(false)
-		m.sendOutputFinal(OutputInfo{Done: true, Message: "没有输出任何画面"})
+		m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Message: "没有输出任何画面"})
 		return
 	}
 	if err := encoder.Close(true); err != nil {
 		m.log.Error("close encoder failed: %s", err.Error())
-		m.sendOutputFinal(OutputInfo{Done: true, Frame: written, Total: total, Message: "输出失败: " + err.Error()})
+		m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Frame: written, Total: total, Message: "输出失败: " + err.Error()})
 		return
 	}
-	m.log.Info("output finished: %s frames=%d (video frames decoded: %d)", outputFile, written, frameIndex)
+	m.log.Info("output finished: %s frames=%d", outputFile, written)
 	m.sendOutputFinal(OutputInfo{
-		Done:   true,
-		Frame:  written,
-		Total:  total,
-		Output: outputFile,
+		Preview: preview,
+		Done:    true,
+		Frame:   written,
+		Total:   total,
+		Output:  outputFile,
 		Message: fmt.Sprintf("输出完成：%s（%d 帧）", filepath.Base(outputFile), written),
 	})
+}
+
+// buildOutputAudio 生成输出用的音轨（临时 m4a）。
+// 只有主视频一路音轨、音量 100%、以主视频为准时直接复制原音轨（和以前完全一样）；
+// 其余情况按「以谁为准」把两路音频对齐后混合：
+//   - 以主视频为准：主视频音频从 0 开始，背景视频的音频晚「偏移」秒（偏移为负就是提前）；
+//   - 以背景视频为准：背景视频音频从 0 开始，主视频的音频晚「-偏移」秒。
+//
+// 落在输出时间范围之外的部分用 atrim 裁掉，按各自音量缩放（volume）再混合（amix normalize=0 只相加不衰减）。
+func (m *RotaenoVideoManager) buildOutputAudio(tempDir string, mainVolume, bgVolume, offset float64, fromBg bool, duration, fromTime float64, bgPath string, bgHasAudio bool) (string, error) {
+	output := filepath.Join(tempDir, "audio.m4a")
+	if !fromBg && mainVolume == 1 && !bgHasAudio && m.meta.HasAudio && fromTime == 0 {
+		return extractAudio(m.filePath, tempDir)
+	}
+	// 每一路音频在输出时间轴上的起点（秒），负数表示它的开头会被输出截掉
+	type audioTrack struct {
+		path   string
+		volume float64
+		start  float64
+	}
+	var tracks []audioTrack
+	if m.meta.HasAudio {
+		start := 0.0
+		if fromBg {
+			start = -offset
+		}
+		tracks = append(tracks, audioTrack{m.filePath, mainVolume, start - fromTime})
+	}
+	if bgHasAudio {
+		start := offset
+		if fromBg {
+			start = 0
+		}
+		tracks = append(tracks, audioTrack{bgPath, bgVolume, start - fromTime})
+	}
+	if len(tracks) == 0 {
+		return "", nil
+	}
+	args := []string{"-y", "-v", "error"}
+	filters := make([]string, 0, len(tracks)+1)
+	labels := ""
+	for i, track := range tracks {
+		args = append(args, "-i", track.path)
+		from := math.Max(0, -track.start)
+		length := duration - math.Max(0, track.start)
+		if length <= 0 {
+			continue
+		}
+		chain := fmt.Sprintf("[%d:a:0]atrim=start=%.6f:duration=%.6f,asetpts=PTS-STARTPTS,volume=%.4f", i, from, length, track.volume)
+		if track.start > 0 {
+			chain += fmt.Sprintf(",adelay=all=1:delays=%d", int(math.Round(track.start*1000)))
+		}
+		label := fmt.Sprintf("[a%d]", i)
+		filters = append(filters, chain+label)
+		labels += label
+	}
+	if labels == "" {
+		return "", nil
+	}
+	if len(filters) == 1 {
+		filters = append(filters, labels+"anull[aout]")
+	} else {
+		filters = append(filters, fmt.Sprintf("%samix=inputs=%d:duration=longest:normalize=0[aout]", labels, len(filters)))
+	}
+	args = append(args, "-filter_complex", strings.Join(filters, ";"), "-map", "[aout]", "-vn", "-c:a", "aac", "-b:a", "192k", "-f", "mp4", output)
+	cmd := exec.Command(ffmpegPath(), args...)
+	hideCommandWindow(cmd)
+	stderr := &bytes.Buffer{}
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("%w, %s", err, stderr.String())
+	}
+	return output, nil
 }
 
 // lastFrameEnd 在拿不到容器时长时，用最后一帧时间加一个平均帧间隔估算视频结尾
@@ -401,7 +618,7 @@ func lastFrameEnd(times []float64) float64 {
 	if n == 1 {
 		return times[0] + 1.0/60
 	}
-	return times[n-1] + (times[n-1] - times[0])/float64(n-1)
+	return times[n-1] + (times[n-1]-times[0])/float64(n-1)
 }
 
 // computeOutputTiming 计算输出的平均帧率、总帧数，并判断是否需要按原视频逐帧改写时间。

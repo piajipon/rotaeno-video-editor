@@ -3,12 +3,16 @@
 #
 # 一条命令完成：编译 → 组装 .app 包 → 复制 ffmpeg → 签名 → 生成 zip
 #
+# 每个架构都会打两个发布包：
+#   完整版（文件名不带后缀）      —— 带 ffmpeg / ffprobe
+#   精简版（文件名带 -noffmpeg）  —— 不带 ffmpeg 工具
+#
 # 用法（在项目目录下执行）：
-#   ./build.sh                    编译当前机器架构 + 打包
+#   ./build.sh                    编译当前机器架构 + 打包（完整版 + 精简版）
 #   ./build.sh --arch=both        同时编译 Apple 芯片(arm64) 和 Intel(x86_64) 两个包
 #   ./build.sh --arch=arm64       只编译 arm64（可在一台 Mac 上交叉编译另一种架构）
 #   ./build.sh --arch=x86_64      只编译 x86_64
-#   ./build.sh --no-ffmpeg        只编译，不复制 ffmpeg（也不打包）
+#   ./build.sh --no-ffmpeg        只编译，不复制 ffmpeg（调试用，也不打包）
 #   ./build.sh --no-zip           编译并组装 .app，但不生成 zip
 #
 # 依赖：
@@ -49,7 +53,7 @@ for arg in "$@"; do
         --no-ffmpeg|-NoFfmpeg) NO_FFMPEG=1 ;;
         --no-zip|-NoZip)       NO_ZIP=1 ;;
         -h|--help)
-            sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -262,26 +266,39 @@ echo "  2) 或者在终端执行：open \"$BUILD_DIR/macos-$ARCHS/$APP_NAME.app\
 echo "  3) 想看日志输出可以直接跑二进制：\"$BUILD_DIR/macos-$ARCHS/$APP_NAME.app/Contents/MacOS/$APP_NAME\""
 
 # ---------------------------------------------------------------- 打包 zip
+# 每个架构都打两个包：
+#   完整版（文件名不带后缀）    —— 带 ffmpeg / ffprobe
+#   精简版（文件名 -noffmpeg）  —— 不带 ffmpeg 工具
 if [ "$NO_FFMPEG" -eq 0 ] && [ "$NO_ZIP" -eq 0 ]; then
     step "正在打包 zip"
     for arch in $ARCHS; do
         label="$(arch_label "$arch")"
         stage_app="$BUILD_DIR/macos-$arch/$APP_NAME.app"
-        stage_dir="$BUILD_DIR/dist-$arch"
-        rm -rf "$stage_dir"
-        mkdir -p "$stage_dir"
-        cp -R "$stage_app" "$stage_dir/"
-        if [ -f "$README_SRC" ]; then
-            cp -f "$README_SRC" "$stage_dir/使用说明.txt"
-        fi
-
-        zip_path="$BUILD_DIR/$APP_NAME-macOS-$label-v$VERSION.zip"
-        rm -f "$zip_path"
-        # 用 ditto 而不是 zip：它能正确保留 .app 的目录结构、权限和扩展属性
-        ditto -c -k --sequesterRsrc --keepParent "$stage_dir" "$zip_path"
-        rm -rf "$stage_dir"
-        echo "压缩包（${label}）: ${zip_path}（$(du -h "$zip_path" | cut -f1)）"
+        for flavor in full lite; do
+            stage_dir="$BUILD_DIR/dist-$arch-$flavor"
+            rm -rf "$stage_dir"
+            mkdir -p "$stage_dir"
+            cp -R "$stage_app" "$stage_dir/"
+            if [ "$flavor" = "lite" ]; then
+                # 精简版：把 ffmpeg 工具目录去掉。去掉文件后原来的 ad-hoc 签名会失效，所以要重新签一次
+                rm -rf "$stage_dir/$APP_NAME.app/Contents/MacOS/ffmpeg"
+                if command -v codesign >/dev/null 2>&1; then
+                    codesign --force --deep --sign - "$stage_dir/$APP_NAME.app" >/dev/null 2>&1 || true
+                fi
+                zip_path="$BUILD_DIR/$APP_NAME-macOS-$label-v$VERSION-noffmpeg.zip"
+            else
+                zip_path="$BUILD_DIR/$APP_NAME-macOS-$label-v$VERSION.zip"
+            fi
+            if [ -f "$README_SRC" ]; then
+                cp -f "$README_SRC" "$stage_dir/使用说明.txt"
+            fi
+            rm -f "$zip_path"
+            # 用 ditto 而不是 zip：它能正确保留 .app 的目录结构、权限和扩展属性
+            ditto -c -k --sequesterRsrc --keepParent "$stage_dir" "$zip_path"
+            rm -rf "$stage_dir"
+            echo "压缩包（${label}，${flavor}）: ${zip_path}（$(du -h "$zip_path" | cut -f1)）"
+        done
     done
     echo ""
-    echo "发布包内结构：$APP_NAME.app + 使用说明.txt"
+    echo "每个架构两个包：不带后缀的完整版带 ffmpeg/ffprobe；-noffmpeg 的精简版不带 ffmpeg 工具。"
 fi

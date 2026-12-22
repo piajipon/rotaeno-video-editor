@@ -49,7 +49,7 @@ func TestRenderNoVideo(t *testing.T) {
 	m := NewRotaenoVideoManager(cfg, newLog)
 	defer m.Stop()
 
-	img := m.renderFrame(0, nil)
+	img := m.renderFrame(0, nil, nil)
 	if img == nil {
 		t.Fatal("未加载视频时渲染失败")
 	}

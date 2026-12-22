@@ -26,7 +26,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -167,6 +166,19 @@ type RotaenoVideoManager struct {
 	// 解析结果
 	times   []float64
 	degrees []float64
+
+	// 背景视频（用户选择并加载成功后才有）
+	bg *backgroundVideo
+
+	// 时间线：输出每一帧的时间，以及它对应的主视频 / 背景视频帧号（-1 表示这一帧不画那个视频）。
+	// 解析完成后（tlFinal）才会按「以谁为准」和「视频偏移」重建，解析期间先按主视频自己的帧号走。
+	tlTimes   []float64
+	tlMain    []int
+	tlBg      []int
+	tlDegrees []float64
+	tlFinal   bool
+	// 当前时间线是否以背景视频为准（输出时音频对齐要用）
+	tlFromBg bool
 	// 可以预览的帧数
 	readFrame int
 
@@ -542,6 +554,12 @@ func (m *RotaenoVideoManager) InitVideo(filePath string) error {
 	m.timesDone = false
 	m.degreesDone = false
 	m.audioDone = false
+	// 重新解析：时间线先作废，等解析结束后再重建
+	m.tlFinal = false
+	m.tlTimes = nil
+	m.tlMain = nil
+	m.tlBg = nil
+	m.tlDegrees = nil
 	m.mutex.Unlock()
 
 	meta, err := probeVideo(filePath)
@@ -737,70 +755,19 @@ func (m *RotaenoVideoManager) readTimestamps() {
 }
 
 // readPacketTimestamps 用 packet 的 pts 一次性拿到所有帧的时间。
-// mp4/h264 这类容器里一个 packet 正好对应一帧，packet 的 pts 就是该帧的显示时间，
-// 但 packet 是按解码顺序排列的（有 B 帧时不单调），所以拿到后要排序。
-//
-// 注意：带 edit list 的文件（剪辑/录屏软件常见）里会有一部分 packet 被标成“不显示”
-// （flags 里的 D）——比如开头的几十帧预卷、或者末尾多出来的一帧。ffmpeg 解码时
-// 根本不会输出它们，时间列表里必须一起跳过，否则后面的每一帧时间都会整体错位
-// （表现为画面比声音慢半拍到半秒多，而且越往后面越明显）。
-// 数量对不上时返回 false，交给逐帧解析兜底。
+// 具体怎么读（跳过 edit list 标记为不显示的帧、数量校验）见 bgvideo.go 的 probePacketTimes，
+// 背景视频也走同一套逻辑。数量对不上时返回 false，交给逐帧解析兜底。
 func (m *RotaenoVideoManager) readPacketTimestamps() bool {
 	if m.meta.NbFrames <= 0 {
 		return false
 	}
 	start := time.Now()
-	cmd := exec.Command(
-		ffprobePath(),
-		"-v", "error",
-		"-select_streams", "v:0",
-		"-show_entries", "packet=pts_time,flags",
-		"-of", "csv=p=0",
-		m.filePath,
-	)
-	hideCommandWindow(cmd)
-	stderr := &bytes.Buffer{}
-	cmd.Stderr = stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		m.log.Error("get packet stdout pipe failed: %s", err.Error())
-		return false
-	}
-	if err := cmd.Start(); err != nil {
-		m.log.Error("start ffprobe for packets failed: %s", err.Error())
-		return false
-	}
-	times := make([]float64, 0, m.meta.NbFrames)
-	discarded := 0
-	scanner := bufio.NewScanner(stdout)
-	for scanner.Scan() {
-		fields := strings.Split(strings.TrimSpace(scanner.Text()), ",")
-		if len(fields) < 2 {
-			continue
-		}
-		if strings.Contains(fields[1], "D") {
-			// 被 edit list 标记为不显示的帧，解码时不会出来
-			discarded++
-			continue
-		}
-		value, err := strconv.ParseFloat(fields[0], 64)
-		if err != nil {
-			continue
-		}
-		times = append(times, value)
-	}
-	cmd.Wait()
+	times, discarded, ok := probePacketTimes(m.filePath, m.meta.NbFrames)
 	if m.stopRequested() {
 		return true
 	}
-	if len(times)+discarded != m.meta.NbFrames {
-		m.log.Warn("packet count %d + discarded %d != nb_frames %d, fallback to frame scan",
-			len(times), discarded, m.meta.NbFrames)
-		return false
-	}
-	sort.Float64s(times)
-	if len(times) == 0 {
-		m.log.Warn("no displayed packet, fallback to frame scan")
+	if !ok {
+		m.log.Warn("packet timestamps not usable (nb_frames %d), fallback to frame scan", m.meta.NbFrames)
 		return false
 	}
 	m.mutex.Lock()
@@ -897,6 +864,22 @@ func (m *RotaenoVideoManager) fillMissingTimesLocked() {
 
 // updateReadFrameLocked 重新计算可以预览的帧数
 func (m *RotaenoVideoManager) updateReadFrameLocked() {
+	if m.tlFinal {
+		// 时间线建好以后，可预览的帧数就是时间线的帧数（以背景视频为准时可能比主视频多/少）
+		m.readFrame = len(m.tlTimes)
+		if m.currentFrame > m.readFrame {
+			m.currentFrame = m.readFrame
+		}
+		return
+	}
+	if len(m.times) == 0 && len(m.tlTimes) > 0 {
+		// 主视频还没加载、只有背景视频：能预览的就是背景视频的帧
+		m.readFrame = len(m.tlTimes)
+		if m.currentFrame > m.readFrame {
+			m.currentFrame = m.readFrame
+		}
+		return
+	}
 	count := len(m.times)
 	if len(m.degrees) < count {
 		count = len(m.degrees)
@@ -947,6 +930,19 @@ func (m *RotaenoVideoManager) statusLoop() {
 			if finished {
 				// 解析全部结束，允许用户再选择新的视频
 				m.readingVideo = false
+				if !m.tlFinal {
+					// 解析完才按「以谁为准」和「视频偏移」建时间线（这之前预览先按主视频自己的帧号走）
+					m.tlFinal = true
+					m.rebuildTimelineLocked()
+					m.updateReadFrameLocked()
+				}
+			}
+			readFrame = m.readFrame
+			if m.tlFinal {
+				totalFrame = len(m.tlTimes)
+				if totalFrame > 0 {
+					totalTime = m.tlTimes[totalFrame-1]
+				}
 			}
 			m.mutex.Unlock()
 
@@ -1036,86 +1032,6 @@ func (m *RotaenoVideoManager) GetImageByFrame(frame int) (*image.RGBA, error) {
 	return convertToRGBA(img), nil
 }
 
-// streamVideoFrames 顺序解码整个视频，每解出一帧调用一次 callback。
-// callback 返回 false 表示提前结束。
-func (m *RotaenoVideoManager) streamVideoFrames(callback func(index int, img *image.RGBA) bool) error {
-	m.mutex.Lock()
-	path := m.filePath
-	width := m.meta.Width
-	height := m.meta.Height
-	steps := make([]string, 0, 2)
-	if hdr := buildHDRFilter(m.config.VideoConfig, m.meta); hdr != "" {
-		steps = append(steps, hdr)
-	}
-	rotate := m.config.VideoConfig.Rotate
-	if filter := rotateFilter(rotate); filter != "" {
-		steps = append(steps, filter)
-	}
-	m.mutex.Unlock()
-	filter := strings.Join(steps, ",")
-	// 旋转 90° / 270° 时画面的宽高会互换，每帧的字节数也要跟着换
-	if rotate == 90 || rotate == 270 {
-		width, height = height, width
-	}
-	if width <= 0 || height <= 0 {
-		return errors.New("视频尺寸未知")
-	}
-
-	args := []string{
-		"-v", "error",
-		"-i", path,
-		"-map", "0:v:0",
-		"-an",
-		"-fps_mode", "passthrough",
-	}
-	if filter != "" {
-		args = append(args, "-vf", filter)
-	}
-	args = append(args, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1")
-	cmd := exec.Command(ffmpegPath(), args...)
-	hideCommandWindow(cmd)
-	stderr := &bytes.Buffer{}
-	cmd.Stderr = stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-
-	frameSize := width * height * 4
-	buffer := make([]byte, frameSize)
-	index := 0
-	stop := false
-	for {
-		if _, err := io.ReadFull(stdout, buffer); err != nil {
-			if err != io.EOF && err != io.ErrUnexpectedEOF {
-				m.log.Error("read video frame %d failed: %s", index, err.Error())
-			}
-			break
-		}
-		// 复用同一块缓冲区：callback 内部会把画面合成到新的画布上，不会保留 src
-		img := &image.RGBA{
-			Pix:    buffer,
-			Stride: width * 4,
-			Rect:   image.Rect(0, 0, width, height),
-		}
-		if !callback(index, img) {
-			stop = true
-			break
-		}
-		index++
-	}
-	if stop {
-		cmd.Process.Kill()
-	}
-	if err := cmd.Wait(); err != nil && !stop {
-		m.log.Warn("ffmpeg for streaming end with error: %s, stderr: %s", err.Error(), stderr.String())
-	}
-	return nil
-}
-
 // ---------------------------------------------------------------- 配置更新
 
 // applyConfig 更新配置、使所有缓存失效并请求重绘
@@ -1125,6 +1041,8 @@ func (m *RotaenoVideoManager) applyConfig(update func(cfg *RotaenoVideoConfig)) 
 	m.configVersion++
 	m.cache = make(map[int]*image.RGBA)
 	m.cacheOrder = m.cacheOrder[:0]
+	// 偏移、以谁为准、背景视频开关都可能变：时间线要跟着重算（不解码，只是重新做映射）
+	m.rebuildTimelineLocked()
 	m.updateReadFrameLocked()
 	m.mutex.Unlock()
 	m.imageMutex.Lock()
@@ -1215,7 +1133,9 @@ func (m *RotaenoVideoManager) drawLoop() {
 			readFrame := m.readFrame
 			version := m.configVersion
 			timeValue := 0.0
-			if frame >= 1 && frame <= len(m.times) {
+			if m.tlFinal && frame >= 1 && frame <= len(m.tlTimes) {
+				timeValue = m.tlTimes[frame-1]
+			} else if frame >= 1 && frame <= len(m.times) {
 				timeValue = m.times[frame-1]
 			}
 			m.mutex.Unlock()
@@ -1231,7 +1151,7 @@ func (m *RotaenoVideoManager) drawLoop() {
 			}
 			img := m.cachedFrame(frame)
 			if img == nil {
-				img = m.renderFrame(frame, nil)
+				img = m.renderFrame(frame, nil, nil)
 				if img == nil {
 					continue
 				}

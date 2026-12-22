@@ -1,0 +1,108 @@
+name: 构建 Windows 发布包
+
+# 在 GitHub Actions 的 Windows 构建机上原生编译 Windows 版。
+# 本项目的 GUI 框架 Fyne 依赖 cgo，Windows 上需要 mingw 的 gcc；windows-latest 镜像自带
+# （见下面对 gcc 的检查，没有的话会临时用 choco 装一份），所以不需要交叉编译、也不依赖
+# Gitee Go 之类的其它流水线。
+#
+# 和 macOS 一样，一次出两种包：
+#   Rotaeno视频编辑器-windows-x64-v<版本>.zip           完整版：带 ffmpeg.exe / ffprobe.exe
+#   Rotaeno视频编辑器-windows-x64-v<版本>-noffmpeg.zip  精简版：不带 ffmpeg 工具
+# 打包逻辑都在 build.ps1 里（本地 build.bat 跑的也是同一份脚本）。
+
+on:
+  push:
+    branches:
+      - master
+  # 也可以在网页上手动点 “Run workflow”
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      # 注意：下面这些内联脚本必须用 shell: pwsh（PowerShell 7）。
+      # GitHub 会把 run 的内容写成不带 BOM 的临时 .ps1；Windows PowerShell 5.1 遇到没有 BOM 的
+      # 文件会按系统 ANSI 代码页解码，脚本里的中文会变成乱码、连引号都被拆坏 → 直接语法错误。
+      # PowerShell 7（pwsh）默认按 UTF-8 读，就没这个问题。
+      #
+      # Fyne 的 Windows 端走 cgo，需要 gcc。windows-latest 镜像自带 MinGW-w64 的 gcc；
+      # 万一某个镜像版本没把它放进 PATH，再用 choco 装一份 mingw。
+      - name: 检查 C 编译器（cgo 需要 gcc）
+        shell: pwsh
+        run: |
+          $gcc = Get-Command gcc -ErrorAction SilentlyContinue
+          if (-not $gcc) {
+            Write-Host '没有找到 gcc，用 choco 安装 mingw…'
+            choco install mingw -y --no-progress
+            $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+            $gcc = Get-Command gcc -ErrorAction SilentlyContinue
+          }
+          if (-not $gcc) { throw '找不到 gcc，无法编译 cgo 的 Windows 程序' }
+          gcc --version
+
+      # GitHub 对普通 git 仓库里的单个文件有 100 MB 的硬限制，而仓库里的 windows/ffmpeg/*.exe
+      # 每个约 141 MB —— 直接推到 GitHub 会被拒绝，所以 checkout 里可能没有这两个工具。
+      # 缺了就在构建机上补一份：项目自带的本来就是 gyan.dev 的 full build（带 libx264/zscale），
+      # 这里下载同一个来源的最新完整版，用 runner 自带的 7z 解开，取出两个 exe。
+      - name: 准备 windows 版 ffmpeg / ffprobe
+        shell: pwsh
+        run: |
+          # 下载 100 多 MB 的文件，进度条反而拖慢 Invoke-WebRequest
+          $ProgressPreference = 'SilentlyContinue'
+          $missing = @(@('ffmpeg.exe', 'ffprobe.exe') | Where-Object { -not (Test-Path (Join-Path 'windows\ffmpeg' $_)) })
+          if ($missing.Count -eq 0) { Write-Host '仓库里已经有这两个工具，跳过下载'; exit 0 }
+          Write-Host "缺少: $($missing -join ', ')，下载 gyan.dev 的 ffmpeg release full …"
+          $archive = Join-Path $env:TEMP 'ffmpeg-release-full.7z'
+          Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z' -OutFile $archive
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { $sevenZip = 'C:\Program Files\7-Zip\7z.exe' }
+          $extract = Join-Path $env:TEMP 'ffmpeg-full'
+          & $sevenZip x $archive "-o$extract" -y | Out-Null
+          New-Item -ItemType Directory -Force windows\ffmpeg | Out-Null
+          foreach ($tool in @('ffmpeg.exe', 'ffprobe.exe')) {
+            $file = Get-ChildItem $extract -Recurse -Filter $tool | Select-Object -First 1
+            if (-not $file) { throw "下载的 ffmpeg 包里没有 $tool" }
+            Copy-Item $file.FullName (Join-Path 'windows\ffmpeg' $tool) -Force
+          }
+          Get-ChildItem windows\ffmpeg
+
+      # 用 Windows PowerShell 5.1（shell: powershell）跑 build.ps1：
+      # 脚本里解压/压缩用的是 .NET Framework 的 System.IO.Compression，5.1 自带；
+      # 默认的 pwsh 是 PowerShell 7，行为不一定一致。
+      - name: 编译并打包（完整版 + 精简版）
+        id: build
+        continue-on-error: true
+        shell: cmd
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File build.ps1
+          if errorlevel 1 exit /b 1
+          dir build\*.zip
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rotaeno-Windows
+          path: build/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      # 上面的编译用了 continue-on-error，这里把失败状态还原，
+      # 保证“有包上传但编译其实失败了”不会伪装成绿色通过。
+      - name: 编译失败则标记任务失败
+        if: steps.build.outcome == 'failure'
+        shell: pwsh
+        run: |
+          echo "编译失败，详情见上一步日志。" >&2
+          exit 1

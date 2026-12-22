@@ -149,8 +149,11 @@ Fyne 自带字体（Inter / Noto Sans / DejaVu）**没有任何中文字形**，
 | 旋转原视频 | 录制时画面就转过的情况一次性转正：不旋转 / 顺时针 90° / 逆时针 90° / 旋转 180°（单选，不可叠加）。**图像和四角色块的读取方向会同时改变**，切换后会自动重新解析视频。视频自带旋转标记（手机录横屏常见）时，程序已经按标记自动转正，这个选项是在**此基础上再转**；标记不规范（有的录屏 App 会写反）时才需要手动补一个 |
 | 视频缩放倍率 | 原画面的绘制倍率，**越小画面越小**（0.7 表示按原尺寸的 70% 绘制） |
 | 视频透明度 | 0-255 |
+| 主视频音量 | 0-200%（默认 100%）。只影响输出视频里主视频的音轨；音频可视化仍然按原音量分析 |
+| 中心点偏移 X / Y | 像素，默认 0。主视频、圆环、轨迹、音频可视化**一起平移**（例如主视频画面偏左时用它把整套图形对齐）。X 正数向右，**Y 正数向上** |
 | 视频开头结尾自动缩放 | 开启后，游戏开始前是“适配画面”的大小，游戏开始时在 N 秒内收拢到配置的倍率，游戏结束后再放大回去；期间**圆环、轨迹、音频环的半径同步向外扩展，直到完全超出画面** |
-| 自动缩放时长 | 上面那段动画的时长 |
+| 视频开头结尾自动淡化 | 和自动缩放二选一（也可以都不开）。游戏开始前、结束后透明度为 0，刚开始/刚结束时在时长内线性变成正常透明度；对**主视频、圆环、轨迹、音频可视化**同时生效 |
+| 自动缩放 / 淡化时长 | 上面这两段动画的时长（两者共用） |
 | 启用裁切环 / 裁切半径 | 把原视频超出圆环的部分裁掉，圆心固定为输出画面中心。半径设得比视频小的值就能得到圆形画面（原来单独的“裁切设置”面板已并入这里） |
 
 > **“适配画面”不是像素 1:1**，而是按原视频长宽比刚好放进画面：
@@ -168,14 +171,22 @@ Fyne 自带字体（Inter / Noto Sans / DejaVu）**没有任何中文字形**，
 
 ### 4.2 背景设置
 
-背景固定是 **一层纯色底 + 一张可选的背景图**：
+背景固定是 **一层纯色底 + 可选的背景图或背景视频**（两者互斥，也可以都不选）：
 
 | 配置 | 说明 |
 | --- | --- |
 | 纯色底颜色 | 只有 RGB，**不提供透明度**（最终视频是 MP4，没有透明通道）；默认黑色 |
 | 启用背景图 | 勾选后把背景图叠在纯色底上面；没选图片时就只有纯色底 |
-| 背景图透明度 | 0-255，只影响背景图本身，不影响纯色底 |
-| 背景图缩放方式 | 自动填满 / 水平填满 / 垂直填满 / 手动调整（手动时可改水平平移、竖直平移、缩放倍率） |
+| 启用背景视频 | 把一段视频垫在画面最底下（例如手打画面）。和背景图互斥。背景视频**不做旋转矫正、不读角度、也不分析音频**，只读每一帧的时间；它和主视频一样**启动时不会自动加载上一次的**，选过之后才加载 |
+| 背景透明度 | 0-255，只影响背景图 / 背景视频本身，不影响纯色底（两者共用） |
+| 背景缩放方式 | 自动填满 / 水平填满 / 垂直填满 / 手动调整（手动时可改水平平移、竖直平移、缩放倍率）；图片和视频共用 |
+| 视频偏移 | 背景视频相对主视频的偏移（秒）。默认 0 就是两个视频开头对齐；**正数表示背景视频向后偏移（晚出现）**，负数向前 |
+| 对齐向导 | 弹窗里左边是主视频、右边是背景视频（都是未做任何处理的原始画面），各自拖动进度条或点「上一帧 / 下一帧」选到“应该是同一时刻”的两帧，点确定自动算出视频偏移（= 主视频时间 − 背景视频时间） |
+| 背景视频音量 | 0-200%（默认 100%）。输出视频里背景视频的音量 |
+| 时间线（输出时长和帧率）以哪个视频为准 | 「以主视频为准」：输出帧数、每帧时间就是主视频的，背景视频按「主视频时间 − 偏移」就近取帧；「以背景视频为准」：反过来，主视频按「背景视频时间 + 偏移」就近取帧。**超出另一个视频时间范围的帧就不显示那个视频**；以背景视频为准、背景又比主视频长时，超出主视频范围的那几帧只保留背景层，圆环、轨迹、音频可视化都不显示。切换后不需要重新解析主视频，只是重新做映射（旋转角度、音频频谱都按映射好的帧号取）；选了「以背景视频为准」又把背景改回图片 / 取消启用视频时，会自动回到以主视频为准。选的那个视频没加载时会按已加载的那个来 |
+
+> 背景视频和主视频做时间线对齐时，**音频也一起对齐**：以主视频为准时背景音频晚「偏移」秒；
+> 以背景视频为准时主视频音频晚「-偏移」秒；超出输出时段的部分会裁掉（见 7.7）。
 
 ### 4.3 圆环设置
 
@@ -195,6 +206,7 @@ Fyne 自带字体（Inter / Noto Sans / DejaVu）**没有任何中文字形**，
 | 配置 | 说明 |
 | --- | --- |
 | 起始半径 / 扩散速度 | 像素、像素/秒 |
+| 最大半径 | 默认 2210。超出这个半径的轨迹点就不再显示（轨迹不会再画到画面外） |
 | 线宽 | 轨迹线宽度（像素） |
 | 颜色 | 含透明度 |
 
@@ -273,6 +285,12 @@ zscale(PQ/HLG → 线性, npl=峰值亮度) → 转 bt709 原色 → tonemap 压
 
 ---
 
+### 4.7 预览
+
+左侧预览区的「预览」按钮在主视频加载完后可以点：填一个秒数，程序会从当前所在帧往后生成一小段
+`preview.mp4`（固定写在当前文件夹里，每次直接覆盖），生成时可以点「中断输出」取消，
+生成完会自动开窗口循环播放（带声音），关掉窗口就停止。
+
 ## 5. 图层顺序
 
 ```
@@ -295,7 +313,9 @@ zscale(PQ/HLG → 线性, npl=峰值亮度) → 转 bt709 原色 → tonemap 压
 | `video.go` | 视频探测、并行解析（角度 / 时间戳 / 音频）、帧缓存、预览调度、顺序解码 |
 | `render.go` | 图层合成：背景、视频旋转缩放裁切、圆环、轨迹、音频可视化 |
 | `audio.go` | 音频解码、FFT 频谱分析、每帧每个分段的数值与缓降 |
-| `output.go` | 编码：原始帧管道 + 原声音轨混流、可中断、逐帧时间表 |
+| `timeline.go` | 时间线：主视频与背景视频的对齐映射（偏移、以谁为准）、就近取帧 |
+| `bgvideo.go` | 背景视频：只读每帧时间；定点 / 顺序取帧（frameReader） |
+| `output.go` | 编码：原始帧管道 + 音量 / 对齐后的混音、可中断、逐帧时间表、预览片段 |
 | `mp4time.go` | 改写成品 MP4 的逐帧时间表（可变帧率精确还原） |
 | `image_tool.go` | 图像类型转换、双线性插值、draw2d 矢量绘制辅助、角落色块解析 |
 | `theme.go` | 界面主题：加载中文字体（含 `.ttc` 集合抽取） |
@@ -308,10 +328,10 @@ zscale(PQ/HLG → 线性, npl=峰值亮度) → 转 bt709 原色 → tonemap 压
 | `app.rc` / `rsrc_windows_amd64.syso` | Windows 图标资源（`windres` 把 `app.rc` 编成 .syso，链接期嵌进 exe） |
 | `使用说明.txt` / `使用说明-macOS.txt` | 随发布包发给最终用户的说明 |
 | `编译说明-macOS.md` | macOS 编译、运行、依赖与排错 |
-| `编译说明-流水线.md` | Gitee Go / GitHub Actions 自动构建与发布说明 |
-| `VERSION` | **软件版本号（唯一来源）**：两个打包脚本和流水线都从这里读，程序也会把它写进日志 |
-| `.workflow/build-windows.yml` | Gitee Go 流水线：交叉编译 Windows 包并上传制品 |
-| `.github/workflows/build-macos.yml` | GitHub Actions：分别编译 macOS arm64 / x86_64 包 |
+| `编译说明-流水线.md` | GitHub Actions 自动构建与发布说明（Windows + macOS 都在 GitHub 上打包） |
+| `VERSION` | **软件版本号（唯一来源）**：两个打包脚本都从这里读，程序也会把它写进日志 |
+| `.github/workflows/build-windows.yml` | GitHub Actions：编译 Windows 包（完整版 + 精简版） |
+| `.github/workflows/build-macos.yml` | GitHub Actions：分别编译 macOS arm64 / x86_64 包（每个架构各出完整版 + 精简版） |
 | `*_test.go` | 开发期测试（渲染出图、面板截图、短片段输出、界面构建、字体抽取） |
 
 ---
@@ -392,6 +412,42 @@ HDR 视频按 SDR 解释后会整体压暗，色块掉到 128 以下就读不出
 （优先 `-c:a copy`，失败才重编码）再混流，保证**原声完整保留**；输出先写临时文件，
 成功后才改名成目标文件，中断时删除，不会破坏已有文件。
 
+输出时主视频、背景视频各开一个 `frameReader`（顺序解码、按帧号向前取）。时间线里的帧号
+单调不减，所以两个视频都只需要顺序解一遍；同一帧被连续用到时直接复用缓冲。
+
+### 7.7 时间线：背景视频怎么和主视频对齐
+
+`timeline.go` 把两个视频对齐到同一条时间轴上（都以下标数组表示，解析完主视频后调用
+`rebuildTimelineLocked`，之后改偏移 / 以谁为准 / 背景开关都只重算这个映射，**不会重新解析主视频**）：
+
+| 数组 | 含义 |
+| --- | --- |
+| `tlTimes` | 输出每一帧的时间（“为准”视频的时间轴） |
+| `tlMain` | 这一帧画主视频的哪一帧，-1 表示不画（超出主视频范围） |
+| `tlBg` | 这一帧画背景视频的哪一帧，-1 表示不画 |
+| `tlDegrees` | 这一帧的旋转角度（取 `tlMain` 对应的主视频角度） |
+
+* 以主视频为准：`tlTimes = m.times`，`tlBg[k] = 背景视频里最接近 (tlTimes[k] − 偏移) 的那一帧`；
+* 以背景视频为准：`tlTimes = 背景视频时间`，`tlMain[k] = 主视频里最接近 (tlTimes[k] + 偏移) 的一帧`；
+* “最近一帧”用二分查找（`nearestFrameIndex`），目标时间超出 [0, 时长] 就是 -1（不画那个视频）；
+* 旋转角度、音频可视化都按 `tlMain[k]` 去取主视频原来解析出来的 `degrees` / `audioValues`，
+  所以切换时间线不需要重算角度或频谱；`renderState.mainIndex` 就是这个映射。
+
+音频（`buildOutputAudio`）按同一套对齐关系处理：
+以主视频为准时背景音频晚「偏移」秒（负偏移就是提前到 0 之前，用 `atrim` 裁掉开头）；
+以背景视频为准时主视频音频晚「−偏移」秒。两路各自 `volume` 缩放（0~200%），
+`amix=...:normalize=0` 只相加不衰减；只有主视频一路、音量 100%、整段输出时仍走
+`-c:a copy` 直接复制原音轨（和以前完全一致）。音频可视化永远用主视频原始音量的频谱。
+
+### 7.8 预览
+
+左侧的「预览」按钮在主视频解析完成后可点：填一个秒数，就从当前帧往后生成一段
+（不会超出结尾）完整视频，**固定写到程序当前目录的 preview.mp4，每次覆盖**。
+它和正式输出走同一套 `runOutput`，只是范围限定在时间线的 `[from, to)` 帧，
+进度用 `OutputInfo.Preview` 区分显示，可以点「中断输出」打断。
+生成完直接**用系统默认播放器打开** preview.mp4（不弹自己的窗口，也不用 ffplay）。
+从中间开始预览时，两个解码器都会 `-ss` 跳到要用到的第一帧再开始解，不会把前面的帧全解一遍。
+
 ---
 
 ## 8. 编译与打包
@@ -404,28 +460,30 @@ HDR 视频按 SDR 解释后会整体压暗，色块掉到 128 以下就读不出
 build.bat
 ```
 
-一条命令做完：编译 → 复制 ffmpeg → 复制使用说明 → 打包成发布 zip。
+一条命令做完：编译 → 复制 ffmpeg → 复制使用说明 → **打包成两个 zip**：
 
-产物：
-
-```
-build\windows\Rotaeno视频编辑器\          ← 开发时直接运行的目录（保留本机配置）
-build\Rotaeno视频编辑器-v1.0.1.zip        ← 发给别人的发布包（约 126 MB）
-```
+| 产物 | 内容 |
+| --- | --- |
+| `build\windows\Rotaeno视频编辑器\` | 开发时直接运行的目录（保留本机配置，带 ffmpeg） |
+| `build\Rotaeno视频编辑器-windows-x64-v<版本>.zip` | **完整版**：带 `ffmpeg\` 目录（ffmpeg + ffprobe），开箱即用（约 127 MB） |
+| `build\Rotaeno视频编辑器-windows-x64-v<版本>-noffmpeg.zip` | **精简版**：不带 ffmpeg 工具，只装程序（约 12 MB）；用户电脑上要自己准备好 ffmpeg / ffprobe |
 
 zip 内结构（解压出来就是一个文件夹，双击里面的 exe 即可）：
 
 ```
 Rotaeno视频编辑器\
-    Rotaeno视频编辑器.exe      23 MB
+    Rotaeno视频编辑器.exe      24 MB
     config.json                默认参数，不含任何本机路径
     使用说明.txt               面向普通用户的步骤与故障排查
-    ffmpeg\ffmpeg.exe          141 MB
+    ffmpeg\ffmpeg.exe          141 MB   ← 只有完整版才有这个目录
     ffmpeg\ffprobe.exe         141 MB
 ```
 
+> 两个包的内容只差 `ffmpeg\` 这个目录。**精简版**要求用户自己的电脑上能找到 ffmpeg
+> （放到 exe 旁边的 `ffmpeg\` 目录、当前目录，或者 PATH 里都行，查找顺序见 8.5）。
+>
 > 发布包从一个临时目录“干净地”拼出来，不会带 `rotaeno_editer.log`、`启动失败.txt`、
-> 本机视频路径，也不会带用不到的 `ffplay.exe`。
+> 本机视频路径。
 >
 > **exe 没有数字签名**：个人项目没有购买代码签名证书，所以用户第一次运行系统会提示
 > “无法验证发布者 / 未知发布者”，macOS 上则会提示“无法验证开发者”。这是系统行为，
@@ -435,8 +493,8 @@ Rotaeno视频编辑器\
 > `Set-AuthenticodeSignature`），需要时可以把签名步骤接进 `build.ps1` 和流水线。
 
 ```bat
-build.bat -NoZip        REM 编译 + 复制 ffmpeg，但不打包
-build.bat -NoFfmpeg     REM 只编译 exe
+build.bat -NoZip        REM 编译 + 复制 ffmpeg，但不打包（调试用）
+build.bat -NoFfmpeg     REM 只编译 exe，不复制 ffmpeg（调试用，也不打包）
 ```
 
 ### 8.2 macOS
@@ -451,35 +509,49 @@ chmod +x build.sh
 需要 Xcode 命令行工具（`xcode-select --install`）+ Go 1.24+。产物：
 
 ```
-build/macos-arm64/Rotaeno视频编辑器.app
-build/Rotaeno视频编辑器-macOS-arm64-v1.0.1.zip
-build/Rotaeno视频编辑器-macOS-x86_64-v1.0.1.zip
+build/macos-arm64/Rotaeno视频编辑器.app            开发时直接运行的 .app（带 ffmpeg）
+build/Rotaeno视频编辑器-macOS-arm64-v<版本>.zip             完整版（带 ffmpeg / ffprobe）
+build/Rotaeno视频编辑器-macOS-arm64-v<版本>-noffmpeg.zip    精简版（不带 ffmpeg 工具）
+build/Rotaeno视频编辑器-macOS-x86_64-v<版本>.zip            完整版
+build/Rotaeno视频编辑器-macOS-x86_64-v<版本>-noffmpeg.zip   精简版
 ```
+
+精简版是把 `.app` 里的 `Contents/MacOS/ffmpeg/` 目录去掉后再打 zip 的（去掉文件后原有的 ad-hoc
+签名会失效，脚本会重新签一次）。两种包的内容只差这个目录。
 
 ### 8.2.1 版本号写在哪儿
 
-**只有一个地方：仓库根目录的 `VERSION` 文件**（一行，例如 `1.0.1`）。出包的三处都从它读：
+**只有一个地方：仓库根目录的 `VERSION` 文件**（一行，例如 `2.0.0`）。出包的脚本都从它读：
 
 | 谁 | 怎么读 |
 | --- | --- |
 | `build.ps1`（Windows） | `$version = (Get-Content VERSION -Raw).Trim()`，进 zip 文件名 |
 | `build.sh`（macOS） | `VERSION="$(tr -d '\r\n' < VERSION)"`，进 zip 文件名和 `Info.plist` |
-| `.workflow/build-windows.yml`（Gitee Go） | `VERSION="$(tr -d '\r\n' < VERSION)"`，进 zip 文件名和发行版 Tag `v<版本>` |
 
-程序本身也 `//go:embed VERSION`，启动时把版本号写进日志（`version: 1.0.1`），
+两条 GitHub Actions 流水线只是调用这两个脚本，所以也间接用的是同一份版本号。
+程序本身也 `//go:embed VERSION`，启动时把版本号写进日志（`version: 2.0.0`），
 这样拿到用户的日志就能确认他装的是哪个版本。`TestVersionSingleSource` 会检查
-这三处没有自己写死版本号。
+这两处没有自己写死版本号。
 
 ### 8.3 自动构建（CI）
-| 平台 | 在哪构建 | 配置文件 |
-| --- | --- | --- |
-| Windows | Gitee Go（Linux 构建机 + mingw 交叉编译） | `.workflow/build-windows.yml` |
-| macOS ×2 | GitHub Actions（macOS 构建机） | `.github/workflows/build-macos.yml` |
 
-推送到 `master` 自动触发。**为什么 macOS 不在 Gitee Go 上构建**：Gitee Go 只有 Linux
-构建机，而 Fyne 依赖 cgo + macOS SDK，无法在 Linux 上交叉编译出 macOS 程序。
-具体步骤（Gitee 网页上怎么开通、怎么下载产物）见
+**两个平台都在 GitHub Actions 上打包**（原来的 Gitee Go 流水线已删除，`.workflow/` 目录不再存在）：
+
+| 平台 | 在哪构建 | 配置文件 | 产物 |
+| --- | --- | --- | --- |
+| Windows | GitHub Actions `windows-latest`（原生编译，机器自带的 mingw gcc） | `.github/workflows/build-windows.yml` | 完整版 + 精简版 2 个 zip |
+| macOS ×2 | GitHub Actions `macos-latest`（`build.sh --arch=both`） | `.github/workflows/build-macos.yml` | arm64 / x86_64 各 2 个 zip，共 4 个 |
+
+推送到 `master` 自动触发，也可以在网页上手动点 “Run workflow”。具体步骤与下载产物见
 **[编译说明-流水线.md](编译说明-流水线.md)**。
+
+> **Windows 也能在 GitHub 上打包**：GitHub 的 `windows-latest` 是真正的 Windows 虚拟机
+> （Windows Server，装了 Go、PowerShell、MinGW-w64 的 gcc 和 7-Zip），Fyne 的 Windows 端
+> 直接用 cgo + gcc 编译即可，`build.ps1` 原样能跑，不需要像 Gitee Go 那样在 Linux 上交叉编译。
+> 唯一要注意的是 GitHub 对**单个文件 100 MB** 的硬限制：仓库里 `windows\ffmpeg\*.exe`
+> 每个约 141 MB，普通 git 推不上去，所以 Windows 流水线里有一个兜底步骤——
+> checkout 里缺这三个工具时，当场下载 gyan.dev 的 ffmpeg release full（项目自带的就是这个
+> 来源的完整版）并用 7z 解开。macOS 的 ffmpeg 二进制都小于 100 MB，不受影响。
 
 ### 8.4 构建方式的三个注意点
 
@@ -492,27 +564,32 @@ build/Rotaeno视频编辑器-macOS-x86_64-v1.0.1.zip
 * **换图标要重新生成 `rsrc_windows_amd64.syso`**。图标分三层，改的时候一起换：
   1. 窗口/Dock 图标：`icon.png`（`//go:embed` 进程序，`startup.go` 里 `a.SetIcon`）；
   2. Windows exe 文件图标：`icon.ico` → `app.rc` → `rsrc_windows_amd64.syso`
-     （`.syso` 会被 `go build` 自动链接，Gitee 的交叉编译也一样生效）。
+     （`.syso` 会被 `go build` 自动链接，GitHub 的 Windows 构建机上也一样生效）。
      换 `icon.ico` 后执行：
      ```bat
      windres --target=pe-x86-64 -O coff -i app.rc -o rsrc_windows_amd64.syso
      ```
-     （`windres` 随 mingw 提供；Gitee 构建机上的 `gcc-mingw-w64` 也自带）
+     （`windres` 随 mingw 提供；GitHub 的 Windows 构建机自带 mingw 也带）
   3. macOS `.app` 图标：`icon.icns`，`build.sh` 会把它复制成
      `Contents/Resources/AppIcon.icns` 并写进 `Info.plist`。
 
 ### 8.5 关于 ffmpeg
 
-程序需要完整版 ffmpeg。仓库里按平台/架构各放了一份：
+程序需要完整版 ffmpeg。仓库里按平台/架构各放了一份（带 ffmpeg、ffprobe 两个工具）：
 
 | 目录 | 用途 |
 | --- | --- |
-| `windows\ffmpeg\` | Windows 发布包 |
+| `windows\ffmpeg\` | Windows 完整版发布包 |
 | `darwin\x86_64\ffmpeg\` | macOS Intel 包（`--arch=x86_64`） |
 | `darwin\arm64\ffmpeg\` | macOS Apple 芯片包（`--arch=arm64`） |
 
 `build.sh` 打包时按目标架构自动从对应的目录取，**两个 mac 包里带的是各自架构的原生 ffmpeg**，
 Apple 芯片用户不再需要装 Rosetta。
+
+精简版（`-noffmpeg`）没有 ffmpeg 工具，得用户自己的电脑上能找到它们
+（运行时查找顺序：`<exe 目录>/ffmpeg/` → `<当前目录>/ffmpeg/` → 当前目录下的平台目录 → 系统 `PATH`）。
+预览生成完是用**系统默认播放器**打开的，所以包里不需要 ffplay（仓库的 ffmpeg 目录里虽然还留着
+ffplay 文件，打包时不再复制）。
 
 它必须支持：
 
@@ -601,8 +678,10 @@ exe 没有数字签名，点「更多信息 → 仍要运行」即可。
 保存时丢了 UTF-8 BOM，用编辑器的「UTF-8 with BOM」另存。
 
 **Q：发布包为什么这么大？**
-压缩后约 126 MB，其中 100 MB 是 ffmpeg 的两个可执行文件。ffmpeg 本身已经是压缩过的二进制，
-再压不下去；也不建议换成精简版（缺少 `crop`/`hstack`/`vstack`，解析会失败）。
+完整版压缩后约 127 MB，主要是 ffmpeg / ffprobe 两个可执行文件（每个约 141 MB）；
+ffmpeg 本身已经是压缩过的二进制，再压不下去。不想带这两个工具的话可以用
+`-noffmpeg` 的精简版（约 12 MB），但它要求用户电脑上自己准备好完整版 ffmpeg（含
+`crop`/`hstack`/`vstack`/`zscale`/`libx264` 这些能力），否则会解析失败。
 
 **Q：HDR 视频打开后画面很暗、旋转也不对？**
 见 4.6 的「HDR还原」页签。简单说：HDR（PQ/HLG）画面直接按 SDR 解释会整体压暗，

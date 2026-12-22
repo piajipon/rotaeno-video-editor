@@ -34,6 +34,13 @@ type renderState struct {
 	time float64
 	// 自动缩放进度，0 表示正常状态，1 表示完全缩小
 	shrink float64
+	// 开头结尾自动淡化时这一帧的透明度倍率：1 = 正常，0 = 完全透明
+	fade float64
+	// 这一帧对应主视频 / 背景视频的帧号（-1 表示这一帧不画那个视频）
+	mainIndex int
+	bgIndex   int
+	// 这一帧要画的背景视频画面（renderFrame 里解码好放进来）
+	bgImage *image.RGBA
 	// 所有帧的旋转角度与时间
 	degrees []float64
 	times   []float64
@@ -57,52 +64,66 @@ func expandRadius(radius, z, maxRadius float64) float64 {
 	return radius + (maxRadius-radius)*z
 }
 
-// renderFrame 生成指定帧（帧号从 1 开始）的最终画面。
-// src 是已经解码好的原视频画面；传 nil 时会自己去解码一帧（预览用）。
-// 帧号传 0 表示“还没有加载视频”，此时只画背景和圆环等背景层。
-func (m *RotaenoVideoManager) renderFrame(frame int, src *image.RGBA) *image.RGBA {
-	m.mutex.Lock()
-	hasVideo := len(m.times) > 0
-	needAudio := m.config.AudioConfig.Enable && hasVideo
-	m.mutex.Unlock()
-	if needAudio {
-		// 音频数值是按帧递推的，渲染前要先保证已经算到这一帧
-		m.ensureAudioValues(frame)
-	}
+// renderFrame 生成指定帧（帧号从 1 开始，指时间线上的帧）的最终画面。
+// src 是已经解码好的主视频画面，bgSrc 是已经解码好的背景视频画面；传 nil 时会自己去解码
+// （预览用）。帧号传 0 表示“还没有加载视频”，此时只画背景和圆环等背景层。
+func (m *RotaenoVideoManager) renderFrame(frame int, src, bgSrc *image.RGBA) *image.RGBA {
 	st := m.snapshot(frame)
 	if st == nil {
 		return nil
 	}
-	if src == nil && hasVideo {
-		img, err := m.GetImageByFrame(st.frame)
+	hasVideo := len(st.times) > 0 || st.mainIndex >= 0
+	// 音频数值是按主视频帧号递推的，渲染前要先保证已经算到这一帧
+	if st.config.AudioConfig.Enable && hasVideo && st.mainIndex >= 0 {
+		if m.ensureAudioValues(st.mainIndex + 1) {
+			m.mutex.Lock()
+			st.audioValues = m.audioValues
+			m.mutex.Unlock()
+		}
+	}
+	if src == nil && st.mainIndex >= 0 {
+		img, err := m.GetImageByFrame(st.mainIndex + 1)
 		if err != nil {
-			m.log.Error("decode frame %d failed: %s", st.frame, err.Error())
+			m.log.Error("decode frame %d failed: %s", st.mainIndex+1, err.Error())
 		} else {
 			src = img
 		}
 	}
+	if bgSrc == nil && st.bgIndex >= 0 && m.bg != nil {
+		img, err := m.bg.frameImage(st.bgIndex)
+		if err != nil {
+			m.log.Error("decode background frame %d failed: %s", st.bgIndex, err.Error())
+		} else {
+			bgSrc = img
+		}
+	}
+	st.bgImage = bgSrc
+
+	// 以背景视频为准、背景比主视频长的时候，超出主视频范围的那些帧没有主视频的数据：
+	// 圆环、轨迹、音频可视化都完全不显示，只留背景层（和淡出/缩小的状态无关）
+	mainOut := len(st.times) > 0 && st.mainIndex < 0
 
 	canvas := newCanvas(st.width, st.height)
 	m.drawBackgroundLayer(canvas, st)
 	gc := newGraphicContext(canvas)
 	// 背景之上的音频可视化
-	if st.config.AudioConfig.Enable {
+	if st.config.AudioConfig.Enable && !mainOut {
 		drawAudioLayer(gc, st)
 	}
 	// 视频下方的圆环与轨迹
-	if st.config.CircleConfig.Enable && !st.config.CircleConfig.AboveVideo {
+	if st.config.CircleConfig.Enable && !mainOut && !st.config.CircleConfig.AboveVideo {
 		drawCircleLayer(gc, st)
 	}
-	if st.config.TrailConfig.Enable && !st.config.TrailConfig.AboveVideo {
+	if st.config.TrailConfig.Enable && !mainOut && !st.config.TrailConfig.AboveVideo {
 		drawTrailLayer(gc, st)
 	}
 	// 原视频
 	drawVideoLayer(canvas, src, st)
 	// 视频上方的圆环与轨迹
-	if st.config.CircleConfig.Enable && st.config.CircleConfig.AboveVideo {
+	if st.config.CircleConfig.Enable && !mainOut && st.config.CircleConfig.AboveVideo {
 		drawCircleLayer(gc, st)
 	}
-	if st.config.TrailConfig.Enable && st.config.TrailConfig.AboveVideo {
+	if st.config.TrailConfig.Enable && !mainOut && st.config.TrailConfig.AboveVideo {
 		drawTrailLayer(gc, st)
 	}
 	return canvas
@@ -116,53 +137,83 @@ func (m *RotaenoVideoManager) snapshot(frame int) *renderState {
 	width := m.config.GlobalConfig.Width
 	height := m.config.GlobalConfig.Height
 	st := &renderState{
-		config:  m.config,
-		width:   width,
-		height:  height,
-		frame:   frame,
-		version: m.configVersion,
+		config:    m.config,
+		width:     width,
+		height:    height,
+		frame:     frame,
+		version:   m.configVersion,
+		mainIndex: -1,
+		bgIndex:   -1,
+		fade:      1,
 	}
-	st.cx = float64(width)/2 - 0.5
-	st.cy = float64(height)/2 - 0.5
+	// 中心点偏移：主视频、圆环、轨迹、音频可视化都按 st.cx / st.cy 定位，改这里就一起动了
+	st.cx = float64(width)/2 - 0.5 + m.config.VideoConfig.CenterX
+	// 屏幕坐标 y 轴向下，用户说的“上下偏移”和画布坐标方向相反，所以 y 取反
+	st.cy = float64(height)/2 - 0.5 - m.config.VideoConfig.CenterY
 	st.maxRadius = math.Hypot(float64(width), float64(height))/2 + 10
 
-	if len(m.times) == 0 {
+	// 时间线建好之后按时间线的帧来取；那之前（解析中）还是主视频自己的帧
+	times := m.times
+	degrees := m.degrees
+	if len(m.tlTimes) > 0 {
+		times = m.tlTimes
+		degrees = m.tlDegrees
+	}
+	if len(times) == 0 {
 		return st
 	}
 	index := frame - 1
 	if index < 0 {
 		index = 0
 	}
-	if index >= len(m.times) {
-		index = len(m.times) - 1
+	if index >= len(times) {
+		index = len(times) - 1
 	}
 	st.frame = index + 1
 	st.index = index
-	st.time = m.times[index]
-	st.degrees = m.degrees
-	st.times = m.times
-	if index < len(m.degrees) {
-		st.degree = m.degrees[index]
+	st.time = times[index]
+	st.degrees = degrees
+	st.times = times
+	if index < len(degrees) {
+		st.degree = degrees[index]
+	}
+	if index < len(m.tlMain) {
+		st.mainIndex = m.tlMain[index]
+		if index < len(m.tlBg) {
+			st.bgIndex = m.tlBg[index]
+		}
+	} else {
+		st.mainIndex = index
 	}
 	if m.audioValueVersion == m.configVersion {
 		st.audioValues = m.audioValues
 	}
-	st.shrink = m.shrinkProgress(index)
+	// 自动缩放 / 自动淡化的进度按主视频自己的时间算（主视频没画时不处理）
+	if st.mainIndex >= 0 && st.mainIndex < len(m.times) {
+		cfg := m.config.VideoConfig
+		if cfg.Shrink || cfg.Fade {
+			progress := m.edgeProgress(m.times[st.mainIndex])
+			if cfg.Shrink {
+				st.shrink = progress
+			} else {
+				st.fade = 1 - progress
+			}
+		}
+	}
 	return st
 }
 
-// shrinkProgress 计算某一帧的自动缩放进度。
-// 游戏开始前是完全缩小状态，开始时在 ShrinkTime 秒内恢复到正常状态，
-// 游戏结束后再用 ShrinkTime 秒缩小回去。
-func (m *RotaenoVideoManager) shrinkProgress(index int) float64 {
+// edgeProgress 返回开头结尾过渡的进度：0 表示正常状态，1 表示完全“缩小/透明”。
+// 游戏开始前是 1，开始时在 ShrinkTime 秒内线性变为 0，游戏结束后再用 ShrinkTime 秒变回 1。
+// 自动缩放和自动淡化共用这套时间逻辑。
+func (m *RotaenoVideoManager) edgeProgress(t float64) float64 {
 	cfg := m.config.VideoConfig
-	if !cfg.Shrink || cfg.ShrinkTime <= 0 || m.startFrame < 0 || m.endFrame < 0 {
+	if cfg.ShrinkTime <= 0 || m.startFrame < 0 || m.endFrame < 0 {
 		return 0
 	}
 	if m.startFrame >= len(m.times) || m.endFrame >= len(m.times) {
 		return 0
 	}
-	t := m.times[index]
 	startTime := m.times[m.startFrame]
 	endTime := m.times[m.endFrame]
 	duration := cfg.ShrinkTime
@@ -181,35 +232,49 @@ func (m *RotaenoVideoManager) shrinkProgress(index int) float64 {
 	return 1
 }
 
-// drawBackgroundLayer 绘制背景层：先铺一层纯色底，再把可选的背景图叠上去。
+// drawBackgroundLayer 绘制背景层：先铺一层纯色底，再把可选的背景图 / 背景视频叠上去。
 // 纯色底是不透明的，所以最终画面一定不透明（MP4 没有透明通道）。
+// 背景图与背景视频互斥（也可能都不选），透明度、填充方式共用同一组参数。
 func (m *RotaenoVideoManager) drawBackgroundLayer(canvas *image.RGBA, st *renderState) {
 	fillCanvas(canvas, st.config.BackgroundConfig.Color.rgba())
-	if !st.config.BackgroundConfig.ImageEnable || st.config.BackgroundConfig.ImageAlpha == 0 {
+	bgCfg := st.config.BackgroundConfig
+	if bgCfg.ImageAlpha == 0 {
 		return
 	}
-	imageLayer := m.backgroundFor(st)
-	if imageLayer == nil {
+	if bgCfg.VideoEnable {
+		// 背景视频：这一帧没有对应画面（超出范围）时不画。
+		// 视频每帧都不一样，不能像背景图那样缓存缩放结果；直接按行并行缩放着写进画布，
+		// 省掉每帧分配一整幅中间图、再整体遍历一遍的开销。
+		if st.bgImage != nil {
+			drawVideoBackground(canvas, st.bgImage, st)
+		}
 		return
 	}
-	// 背景图按配置的透明度叠在纯色底上（mix 已经包含原图自身的透明度）
-	rate := float64(st.config.BackgroundConfig.ImageAlpha) / 255
-	for offset := 0; offset < len(canvas.Pix) && offset < len(imageLayer.Pix); offset += 4 {
-		pixelAlpha := float64(imageLayer.Pix[offset+3]) / 255
+	if !bgCfg.ImageEnable {
+		return
+	}
+	layer := m.backgroundFor(st)
+	if layer == nil {
+		return
+	}
+	// 背景层按配置的透明度叠在纯色底上（mix 已经包含原图自身的透明度）
+	rate := float64(bgCfg.ImageAlpha) / 255
+	for offset := 0; offset < len(canvas.Pix) && offset < len(layer.Pix); offset += 4 {
+		pixelAlpha := float64(layer.Pix[offset+3]) / 255
 		if pixelAlpha == 0 {
 			continue
 		}
 		mix := rate * pixelAlpha
 		if mix >= 1 {
-			canvas.Pix[offset] = imageLayer.Pix[offset]
-			canvas.Pix[offset+1] = imageLayer.Pix[offset+1]
-			canvas.Pix[offset+2] = imageLayer.Pix[offset+2]
+			canvas.Pix[offset] = layer.Pix[offset]
+			canvas.Pix[offset+1] = layer.Pix[offset+1]
+			canvas.Pix[offset+2] = layer.Pix[offset+2]
 			continue
 		}
 		rest := 1 - mix
-		canvas.Pix[offset] = clampByte(float64(imageLayer.Pix[offset])*mix + float64(canvas.Pix[offset])*rest)
-		canvas.Pix[offset+1] = clampByte(float64(imageLayer.Pix[offset+1])*mix + float64(canvas.Pix[offset+1])*rest)
-		canvas.Pix[offset+2] = clampByte(float64(imageLayer.Pix[offset+2])*mix + float64(canvas.Pix[offset+2])*rest)
+		canvas.Pix[offset] = clampByte(float64(layer.Pix[offset])*mix + float64(canvas.Pix[offset])*rest)
+		canvas.Pix[offset+1] = clampByte(float64(layer.Pix[offset+1])*mix + float64(canvas.Pix[offset+1])*rest)
+		canvas.Pix[offset+2] = clampByte(float64(layer.Pix[offset+2])*mix + float64(canvas.Pix[offset+2])*rest)
 	}
 }
 
@@ -221,10 +286,17 @@ func (m *RotaenoVideoManager) backgroundFor(st *renderState) *image.RGBA {
 		m.background.Bounds().Dx() == st.width && m.background.Bounds().Dy() == st.height {
 		return m.background
 	}
-	src := m.backgroundRaw
-	if src == nil {
+	if m.backgroundRaw == nil {
 		return nil
 	}
+	canvas := scaleBackground(m.backgroundRaw, st)
+	m.background = canvas
+	m.backgroundVersion = st.version
+	return canvas
+}
+
+// scaleBackground 按背景的填充方式把一张原图缩放到输出画布大小（背景图和背景视频共用）
+func scaleBackground(src *image.RGBA, st *renderState) *image.RGBA {
 	canvas := image.NewRGBA(image.Rect(0, 0, st.width, st.height))
 	sw := float64(src.Bounds().Dx())
 	sh := float64(src.Bounds().Dy())
@@ -262,9 +334,88 @@ func (m *RotaenoVideoManager) backgroundFor(st *renderState) *image.RGBA {
 			canvas.SetRGBA(x, y, c)
 		}
 	}
-	m.background = canvas
-	m.backgroundVersion = st.version
 	return canvas
+}
+
+// drawVideoBackground 把背景视频的这一帧按背景的填充方式缩放后，直接合成到画布上。
+// 映射和 scaleBackground 完全一样（中心对齐 + 倍率），只是按行并行、并且一步完成合成：
+// 逐像素取双线性采样的颜色，再按背景透明度混到（已经铺好纯色底的）画布上。
+func drawVideoBackground(canvas *image.RGBA, src *image.RGBA, st *renderState) {
+	bgCfg := st.config.BackgroundConfig
+	rate := float64(bgCfg.ImageAlpha) / 255
+	sw := float64(src.Bounds().Dx())
+	sh := float64(src.Bounds().Dy())
+	xOffset := 0.0
+	yOffset := 0.0
+	scale := 1.0
+	switch bgCfg.FillMode {
+	case BackGroundFillModeAuto:
+		scale = math.Max(float64(st.width)/sw, float64(st.height)/sh)
+	case BackGroundFillModeHorizonal:
+		scale = float64(st.width) / sw
+	case BackGroundFillModeVertical:
+		scale = float64(st.height) / sh
+	case BackGroundFillModeFree:
+		xOffset = bgCfg.XOffset
+		yOffset = bgCfg.YOffset
+		scale = bgCfg.Scale
+	}
+	if scale < 0.0001 {
+		scale = 0.0001
+	}
+	// 反向映射：画布上的点 -> 原图上的点。每一列的 originX 是固定的，先算好，
+	// 内层循环里就不用反复做乘除和 float64(x) 转换了。
+	cx := sw/2 - 0.5
+	cy := sh/2 - 0.5
+	ncx := float64(st.width)/2 - 0.5
+	ncy := float64(st.height)/2 - 0.5
+	originX := make([]float64, st.width)
+	for x := 0; x < st.width; x++ {
+		originX[x] = cx + (float64(x)-ncx-xOffset)/scale
+	}
+	workers := runtime.NumCPU()
+	if workers > st.height {
+		workers = st.height
+	}
+	rowsPer := (st.height + workers - 1) / workers
+	var wg sync.WaitGroup
+	for id := 0; id < workers; id++ {
+		y0 := id * rowsPer
+		y1 := y0 + rowsPer
+		if y1 > st.height {
+			y1 = st.height
+		}
+		if y0 >= y1 {
+			break
+		}
+		wg.Add(1)
+		go func(y0, y1 int) {
+			defer wg.Done()
+			for y := y0; y < y1; y++ {
+				originY := cy + (float64(y)-ncy-yOffset)/scale
+				rowOffset := y * canvas.Stride
+				for x := 0; x < st.width; x++ {
+					c := bilinearSample(src, originX[x], originY)
+					if c.A == 0 {
+						continue
+					}
+					mix := rate * float64(c.A) / 255
+					offset := rowOffset + x*4
+					if mix >= 1 {
+						canvas.Pix[offset] = c.R
+						canvas.Pix[offset+1] = c.G
+						canvas.Pix[offset+2] = c.B
+						continue
+					}
+					rest := 1 - mix
+					canvas.Pix[offset] = clampByte(float64(c.R)*mix + float64(canvas.Pix[offset])*rest)
+					canvas.Pix[offset+1] = clampByte(float64(c.G)*mix + float64(canvas.Pix[offset+1])*rest)
+					canvas.Pix[offset+2] = clampByte(float64(c.B)*mix + float64(canvas.Pix[offset+2])*rest)
+				}
+			}
+		}(y0, y1)
+	}
+	wg.Wait()
 }
 
 // drawVideoLayer 把原视频画面旋转、缩放、裁切后叠加到画布上
@@ -290,7 +441,7 @@ func drawVideoLayer(canvas *image.RGBA, src *image.RGBA, st *renderState) {
 	if scale < 0.0001 {
 		scale = 0.0001
 	}
-	alpha := float64(st.config.VideoConfig.A) / 255
+	alpha := float64(st.config.VideoConfig.A) / 255 * st.fade
 	cutRadius := 0.0
 	if st.config.CutConfig.Enable && st.config.CutConfig.Radius > 0 {
 		cutRadius = expandRadius(st.config.CutConfig.Radius, st.shrink, st.maxRadius)
@@ -392,11 +543,17 @@ func drawVideoLayer(canvas *image.RGBA, src *image.RGBA, st *renderState) {
 	wg.Wait()
 }
 
+// withAlpha 返回按倍率缩放透明度后的颜色（自动淡化用）
+func (c Color) withAlpha(rate float64) Color {
+	c.A = uint8(float64(c.A) * rate)
+	return c
+}
+
 // drawCircleLayer 绘制纯色圆环
 func drawCircleLayer(gc *draw2dimg.GraphicContext, st *renderState) {
 	cfg := st.config.CircleConfig
 	radius := expandRadius(cfg.Radius, st.shrink, st.maxRadius)
-	strokeCircle(gc, st.cx, st.cy, radius, cfg.Width, cfg.Color)
+	strokeCircle(gc, st.cx, st.cy, radius, cfg.Width, cfg.Color.withAlpha(st.fade))
 }
 
 // drawTrailLayer 绘制旋转轨迹。
@@ -416,7 +573,8 @@ func drawTrailLayer(gc *draw2dimg.GraphicContext, st *renderState) {
 	for i := st.index; i >= 0 && i < len(st.times); i-- {
 		distance := cfg.Speed * (st.time - st.times[i])
 		radius := startRadius + distance
-		if radius > st.maxRadius {
+		// 超过“最大半径”的轨迹点不显示；最大半径也不会超过画面能容纳的范围
+		if radius > cfg.MaxRadius || radius > st.maxRadius {
 			break
 		}
 		angle := 0.0
@@ -437,8 +595,8 @@ func drawTrailLayer(gc *draw2dimg.GraphicContext, st *renderState) {
 		mirror[i] = [2]float64{2*st.cx - p[0], 2*st.cy - p[1]}
 	}
 	// 关于画面中心点对称的另一条轨迹，等价于把角度加上 180°；两条轨迹都只画线本身
-	strokeSmoothPolyline(gc, points, cfg.Width, cfg.Color)
-	strokeSmoothPolyline(gc, mirror, cfg.Width, cfg.Color)
+	strokeSmoothPolyline(gc, points, cfg.Width, cfg.Color.withAlpha(st.fade))
+	strokeSmoothPolyline(gc, mirror, cfg.Width, cfg.Color.withAlpha(st.fade))
 }
 
 // drawAudioLayer 绘制所有音频可视化环
@@ -450,8 +608,8 @@ func drawAudioLayer(gc *draw2dimg.GraphicContext, st *renderState) {
 	rings := st.config.AudioConfig.Rings
 	for id := range rings {
 		var values []float32
-		if id < len(st.audioValues) && st.index < len(st.audioValues[id]) {
-			values = st.audioValues[id][st.index]
+		if id < len(st.audioValues) && st.mainIndex >= 0 && st.mainIndex < len(st.audioValues[id]) {
+			values = st.audioValues[id][st.mainIndex]
 		}
 		drawAudioRing(gc, st, &rings[id], values)
 	}
@@ -503,7 +661,7 @@ func drawAudioRing(gc *draw2dimg.GraphicContext, st *renderState, ring *AudioRin
 				{st.cx + cosA*radius + tx, st.cy + sinA*radius + ty},
 				{st.cx + cosA*radius - tx, st.cy + sinA*radius - ty},
 				{st.cx + cosA*inner - tx, st.cy + sinA*inner - ty},
-			}, ring.Color)
+			}, ring.Color.withAlpha(st.fade))
 		}
 		return
 	}
@@ -521,7 +679,7 @@ func drawAudioRing(gc *draw2dimg.GraphicContext, st *renderState, ring *AudioRin
 		}
 	}
 	if ring.Width > 0 && ring.Color.A > 0 {
-		gc.SetStrokeColor(ring.Color.premultipliedRGBA())
+		gc.SetStrokeColor(ring.Color.withAlpha(st.fade).premultipliedRGBA())
 		gc.SetLineWidth(ring.Width)
 		gc.MoveTo(points[0][0], points[0][1])
 		for i := 1; i < len(points); i++ {

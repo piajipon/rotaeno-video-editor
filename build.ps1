@@ -1,9 +1,11 @@
 ﻿# 编译 / 打包脚本（必须保存为 UTF-8 带 BOM，否则 Windows PowerShell 5.1 会把中文路径读成乱码）
 #
 # 用法：
-#   build.bat                 编译 + 复制 ffmpeg + 打包成 zip
-#   build.bat -NoFfmpeg       只编译 exe，不复制 ffmpeg
-#   build.bat -NoZip          编译打包但不生成 zip（调试时用，省时间）
+#   build.bat                 编译 + 打两种发布包：
+#                               完整版   —— 带 ffmpeg.exe / ffprobe.exe
+#                               精简版   —— 不带 ffmpeg 工具（文件名带 -noffmpeg）
+#   build.bat -NoZip          只编译并把 ffmpeg 复制到输出目录，不打 zip（调试时用，省时间）
+#   build.bat -NoFfmpeg       只编译 exe，不复制 ffmpeg（调试用，也不打 zip）
 param(
     [switch]$NoFfmpeg,
     [switch]$NoZip
@@ -13,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 
 # 版本号统一写在仓库根目录的 VERSION 文件里（只改那一处），
-# macOS 的 build.sh 和两条流水线读的也是它。版本号会进 zip 文件名。
+# macOS 的 build.sh 和两条 GitHub Actions 流水线打包时用的也是它。版本号会进 zip 文件名。
 $versionFile = Join-Path $root 'VERSION'
 if (-not (Test-Path $versionFile)) {
     throw "找不到 $versionFile（版本号统一写在这个文件里，例如 1.0.1）"
@@ -45,7 +47,6 @@ if (-not $go) {
 }
 
 # ---------------------------------------------------------------- 编译
-# ---------------------------------------------------------------- 编译
 # 注意这里用 `go build .` 编译整个包，而不是把 .go 文件一个个列出来。
 # 一列出来 go 就会忽略文件里的 //go:build 约束，platform_windows.go 和
 # platform_darwin.go 会同时参与编译，直接报重复定义。
@@ -67,6 +68,8 @@ try {
 Write-Output "编译完成: $exePath"
 
 # ---------------------------------------------------------------- 复制 ffmpeg
+# 完整版发布包要带两个工具：ffmpeg（转码）、ffprobe（读时间戳）
+$ffmpegTools = @('ffmpeg.exe', 'ffprobe.exe')
 $ffmpegOut = Join-Path $outDir 'ffmpeg'
 if (-not $NoFfmpeg) {
     $ffmpegSource = Join-Path $root 'windows\ffmpeg'
@@ -77,9 +80,9 @@ if (-not $NoFfmpeg) {
         throw '找不到 ffmpeg 目录（应为 windows\ffmpeg）'
     }
     New-Item -ItemType Directory -Force -Path $ffmpegOut | Out-Null
-    # 只留程序真正用到的两个工具，顺手清掉历史遗留的 ffplay.exe（142MB）
-    Get-ChildItem $ffmpegOut -File | Where-Object { $_.Name -notin @('ffmpeg.exe', 'ffprobe.exe') } | Remove-Item -Force
-    foreach ($tool in @('ffmpeg.exe', 'ffprobe.exe')) {
+    # 输出目录只保留这两个工具，清掉别的遗留文件
+    Get-ChildItem $ffmpegOut -File | Where-Object { $_.Name -notin $ffmpegTools } | Remove-Item -Force
+    foreach ($tool in $ffmpegTools) {
         $from = Join-Path $ffmpegSource $tool
         if (-not (Test-Path $from)) {
             throw "缺少 $tool"
@@ -100,6 +103,8 @@ if (-not $NoFfmpeg) {
         Write-Warning 'ffmpeg 缺少 libx264 编码器，无法输出视频'
     }
     Write-Output "已复制 ffmpeg: $ffmpegOut"
+} else {
+    Write-Output '跳过 ffmpeg（-NoFfmpeg，只编译 exe）'
 }
 
 # ---------------------------------------------------------------- 默认配置
@@ -123,48 +128,64 @@ Write-Output ''
 Write-Output "可执行文件: $exePath"
 
 # ---------------------------------------------------------------- 打包 zip
-# 正式发布用的压缩包。不能直接把发布目录压进去，原因有三个：
-#   1. 发布目录里会有调试时生成的 rotaeno_editer.log / 启动失败.txt；
-#   2. 发布目录里的 config.json 往往带着本机的视频路径（换台电脑就没用了）；
-#   3. 发布目录里的 ffmpeg 目录可能还有用不到的 ffplay.exe（142MB）。
-# 所以先在一个临时目录里摆好「干净的一份」，再压它。
-if (-not $NoZip) {
+# 每次打包都出两个 zip（内容一样，只差有没有 ffmpeg 工具）：
+#   Rotaeno视频编辑器-windows-x64-v<版本>.zip           完整版：带 ffmpeg.exe / ffprobe.exe
+#   Rotaeno视频编辑器-windows-x64-v<版本>-noffmpeg.zip  精简版：不带 ffmpeg 工具（用户自己的电脑上要有 ffmpeg）
+# 发布包不从输出目录直接压，而是在临时目录里摆好“干净的一份”再压，原因：
+#   1. 输出目录里会有调试时生成的 rotaeno_editer.log / 启动失败.txt；
+#   2. 输出目录里的 config.json 往往带着本机的视频路径（换台电脑就没用了）。
+if (-not $NoZip -and -not $NoFfmpeg) {
     Write-Output ''
     Write-Output '正在准备发布包…'
 
     $stageRoot = Join-Path ([System.IO.Path]::GetTempPath()) 'rotaeno_release'
-    $stageDir = Join-Path $stageRoot 'Rotaeno视频编辑器'
+    $stageFull = Join-Path $stageRoot 'full\Rotaeno视频编辑器'
+    $stageLite = Join-Path $stageRoot 'lite\Rotaeno视频编辑器'
     Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Force -Path (Join-Path $stageDir 'ffmpeg') | Out-Null
+    New-Item -ItemType Directory -Force -Path $stageFull | Out-Null
+    New-Item -ItemType Directory -Force -Path $stageLite | Out-Null
 
-    Copy-Item $exePath (Join-Path $stageDir 'Rotaeno视频编辑器.exe') -Force
-    if (Test-Path $readmeSource) {
-        Copy-Item $readmeSource (Join-Path $stageDir '使用说明.txt') -Force
+    # 两个包共用的文件：exe、使用说明、默认配置
+    foreach ($dir in @($stageFull, $stageLite)) {
+        Copy-Item $exePath (Join-Path $dir 'Rotaeno视频编辑器.exe') -Force
+        if (Test-Path $readmeSource) {
+            Copy-Item $readmeSource (Join-Path $dir '使用说明.txt') -Force
+        }
+        if (Test-Path $configSource) {
+            Copy-Item $configSource (Join-Path $dir 'config.json') -Force
+        }
     }
-    foreach ($tool in @('ffmpeg.exe', 'ffprobe.exe')) {
+    # 完整版：把 ffmpeg / ffprobe 两个工具都放进 ffmpeg 子目录
+    New-Item -ItemType Directory -Force -Path (Join-Path $stageFull 'ffmpeg') | Out-Null
+    foreach ($tool in $ffmpegTools) {
         $from = Join-Path $ffmpegOut $tool
         if (-not (Test-Path $from)) {
             throw "发布包缺少 $tool，请先不要加 -NoFfmpeg"
         }
-        Copy-Item $from (Join-Path $stageDir "ffmpeg\$tool") -Force
-    }
-    # 配置用仓库里的默认值（不含任何本机路径），用户第一次运行就是这套参数
-    if (Test-Path $configSource) {
-        Copy-Item $configSource (Join-Path $stageDir 'config.json') -Force
+        Copy-Item $from (Join-Path $stageFull "ffmpeg\$tool") -Force
     }
 
-    $zipPath = Join-Path $root "build\Rotaeno视频编辑器-v$version.zip"
-    if (Test-Path $zipPath) {
-        Remove-Item $zipPath -Force
-    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipFull = Join-Path $root "build\Rotaeno视频编辑器-windows-x64-v$version.zip"
+    $zipLite = Join-Path $root "build\Rotaeno视频编辑器-windows-x64-v$version-noffmpeg.zip"
+    foreach ($zipPath in @($zipFull, $zipLite)) {
+        if (Test-Path $zipPath) {
+            Remove-Item $zipPath -Force
+        }
+    }
     # 最后一个是 $true：压缩包里保留一层文件夹名，用户解压后不会散落一地
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
-        $stageDir, $zipPath,
+        $stageFull, $zipFull,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $true)
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $stageLite, $zipLite,
         [System.IO.Compression.CompressionLevel]::Optimal,
         $true)
 
-    $zipSize = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
-    Write-Output "压缩包: $zipPath（$zipSize MB）"
+    Write-Output ("完整版（带 ffmpeg / ffprobe）: $zipFull（{0} MB）" -f [math]::Round((Get-Item $zipFull).Length / 1MB, 1))
+    Write-Output ("精简版（不带 ffmpeg 工具）: $zipLite（{0} MB）" -f [math]::Round((Get-Item $zipLite).Length / 1MB, 1))
     Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+} else {
+    Write-Output '跳过打包 zip（-NoZip 或 -NoFfmpeg）'
 }

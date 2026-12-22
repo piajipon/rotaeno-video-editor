@@ -68,8 +68,10 @@ chmod +x build.sh      # 如果是从 Windows 拷过来的压缩包，需要补�
 build/
 ├── macos-arm64/Rotaeno视频编辑器.app
 ├── macos-amd64/Rotaeno视频编辑器.app
-├── Rotaeno视频编辑器-macOS-arm64-v1.0.1.zip     ← 发给 Apple 芯片用户
-└── Rotaeno视频编辑器-macOS-x86_64-v1.0.1.zip    ← 发给 Intel 用户
+├── Rotaeno视频编辑器-macOS-arm64-v<版本>.zip            ← 完整版（带 ffmpeg/ffprobe），发给 Apple 芯片用户
+├── Rotaeno视频编辑器-macOS-arm64-v<版本>-noffmpeg.zip   ← 精简版（不带 ffmpeg 工具）
+├── Rotaeno视频编辑器-macOS-x86_64-v<版本>.zip           ← 完整版，发给 Intel 用户
+└── Rotaeno视频编辑器-macOS-x86_64-v<版本>-noffmpeg.zip  ← 精简版
 ```
 
 （不加 `--arch` 时只出当前机器架构那一个。）
@@ -186,7 +188,7 @@ lipo -create darwin/x86_64/ffmpeg/ffmpeg darwin/arm64/ffmpeg/ffmpeg -output darw
 | --- | --- | --- |
 | 编译脚本 | `build.bat`（纯 ASCII 启动器）+ `build.ps1` | `build.sh` |
 | 产物 | `build\windows\Rotaeno视频编辑器\*.exe` + zip | `build/macos-<架构>/Rotaeno视频编辑器.app` + zip |
-| 自动构建 | Gitee Go（Linux 交叉编译） | GitHub Actions（macOS 机器） |
+| 自动构建 | GitHub Actions（windows-latest，原生编译） | GitHub Actions（macos-latest） |
 | 隐藏子进程窗口 | `SysProcAttr{HideWindow: true}` | 不需要（`platform_darwin.go` 里是空实现） |
 | 启动失败提示 | `MessageBoxW`（user32.dll） | `osascript -e 'display dialog …'` |
 | 配置文件位置 | exe 旁边的 `config.json` | `~/Library/Application Support/…/config.json` |
@@ -194,9 +196,10 @@ lipo -create darwin/x86_64/ffmpeg/ffmpeg darwin/arm64/ffmpeg/ffmpeg -output darw
 | ffmpeg 存放 | `ffmpeg\ffmpeg.exe` | `.app/Contents/MacOS/ffmpeg/ffmpeg` |
 | 签名 / 拦截 | SmartScreen（“已保护你的电脑”） | Gatekeeper（“无法验证开发者”） |
 
-> 自动化编译（Gitee Go / GitHub Actions）的说明见 [编译说明-流水线.md](编译说明-流水线.md)。
-> 简单说：Windows 包能在 Gitee Go 的 Linux 机器上交叉编译；
-> macOS 包必须在 macOS 机器上编译，所以 Gitee Go 做不了，改用 GitHub Actions。
+> 自动化编译（GitHub Actions）的说明见 [编译说明-流水线.md](编译说明-流水线.md)。
+> Windows 和 macOS 都在 GitHub Actions 上打包：Windows 用 windows-latest 原生编译，
+> macOS 用 macos-latest 交叉编译 arm64 / x86_64。两个平台都会出「完整版（带 ffmpeg/ffprobe）」
+> 和「精简版（-noffmpeg，不带 ffmpeg 工具）」两种包。原来的 Gitee Go 流水线已删除。
 
 ---
 

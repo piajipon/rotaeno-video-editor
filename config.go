@@ -10,6 +10,7 @@ package main
 //    里被修正为安全值，保证后续渲染代码不需要再做校验。
 
 import (
+	"bytes"
 	"encoding/json"
 	"image/color"
 	"math"
@@ -95,6 +96,14 @@ type VideoConfig struct {
 	HDRAlgorithm int `json:"hdrAlgorithm"`
 	// 手动模式的去饱和强度（0~3，越大颜色越淡）
 	HDRDesat float64 `json:"hdrDesat"`
+	// 输出时主视频的音量倍率：0 静音，1 原音量，最大 2（200%）。
+	// 只影响输出视频的音轨，音频可视化仍按原视频的音量分析。
+	Volume float64 `json:"volume"`
+	// 画面中心点偏移（像素）：主视频、圆环、轨迹、音频可视化一起平移
+	CenterX float64 `json:"centerX"`
+	CenterY float64 `json:"centerY"`
+	// 是否开启开头结尾自动淡化（与 Shrink 二选一，可以都不开）
+	Fade bool `json:"fade"`
 }
 
 // HDR 色调映射算法，顺序和界面下拉框一致；第一项是"不做压缩、直接映射"
@@ -143,6 +152,17 @@ type BackgroundConfig struct {
 	Scale float64 `json:"scale"`
 	// 旧版本的背景类型（0 空白 / 1 纯色 / 2 图片），只用于迁移老配置，迁移后清零
 	Type int `json:"type,omitempty"`
+	// 是否启用背景视频（与 ImageEnable 互斥，也可以两个都不选）；
+	// 透明度、填充方式、平移、缩放沿用上面图片的那几个参数。
+	VideoEnable bool `json:"videoEnable"`
+	// 背景视频路径
+	VideoPath string `json:"videoPath"`
+	// 背景视频相对主视频的偏移（秒）：正数表示背景视频向后偏移（晚出现），负数向前
+	VideoOffset float64 `json:"videoOffset"`
+	// 输出时背景视频的音量倍率：0 静音，1 原音量，最大 2（200%）
+	VideoVolume float64 `json:"videoVolume"`
+	// 以哪个视频的时间轴为准：0 = 主视频，1 = 背景视频
+	TimelineFrom int `json:"timelineFrom"`
 }
 
 // CircleConfig 是纯色圆环（装饰用）的参数
@@ -165,7 +185,9 @@ type TrailConfig struct {
 	Speed float64 `json:"speed"`
 	// 轨迹线宽度（像素）
 	Width float64 `json:"width"`
-	Color Color   `json:"color"`
+	// 轨迹的最大半径：超出这个半径的轨迹点不再显示
+	MaxRadius float64 `json:"maxRadius"`
+	Color     Color   `json:"color"`
 }
 
 // CutConfig 是裁切环的参数：开启后把原视频超出该圆环的部分裁掉
@@ -289,6 +311,10 @@ func defaultVideoConfig() RotaenoVideoConfig {
 			HDRPeak:      203,
 			HDRAlgorithm: 1,
 			HDRDesat:     0,
+			Volume:       1,
+			CenterX:      0,
+			CenterY:      0,
+			Fade:         false,
 		},
 		BackgroundConfig: BackgroundConfig{
 			Color:       Color{R: 0, G: 0, B: 0, A: 255},
@@ -296,6 +322,7 @@ func defaultVideoConfig() RotaenoVideoConfig {
 			ImageAlpha:  255,
 			FillMode:    BackGroundFillModeAuto,
 			Scale:       1,
+			VideoVolume: 1,
 		},
 		CircleConfig: CircleConfig{
 			Enable:     true,
@@ -310,6 +337,7 @@ func defaultVideoConfig() RotaenoVideoConfig {
 			Radius:     500,
 			Speed:      600,
 			Width:      7,
+			MaxRadius:  2210,
 			Color:      Color{R: 255, G: 255, B: 255, A: 255},
 		},
 		CutConfig: CutConfig{
@@ -363,6 +391,42 @@ func normalizeVideoConfig(cfg *RotaenoVideoConfig) {
 	}
 	if cfg.VideoConfig.HDRDesat > 3 {
 		cfg.VideoConfig.HDRDesat = 3
+	}
+	// 音量倍率 0~2（0 是静音，所以不能用 0 当“没配置”）
+	if math.IsNaN(cfg.VideoConfig.Volume) || cfg.VideoConfig.Volume < 0 {
+		cfg.VideoConfig.Volume = 1
+	}
+	if cfg.VideoConfig.Volume > 2 {
+		cfg.VideoConfig.Volume = 2
+	}
+	if math.IsNaN(cfg.VideoConfig.CenterX) {
+		cfg.VideoConfig.CenterX = 0
+	}
+	if math.IsNaN(cfg.VideoConfig.CenterY) {
+		cfg.VideoConfig.CenterY = 0
+	}
+	// 自动缩放与自动淡化互斥；同时打开时保留缩放
+	if cfg.VideoConfig.Shrink {
+		cfg.VideoConfig.Fade = false
+	}
+	if math.IsNaN(cfg.BackgroundConfig.VideoVolume) || cfg.BackgroundConfig.VideoVolume < 0 {
+		cfg.BackgroundConfig.VideoVolume = 1
+	}
+	if cfg.BackgroundConfig.VideoVolume > 2 {
+		cfg.BackgroundConfig.VideoVolume = 2
+	}
+	if math.IsNaN(cfg.BackgroundConfig.VideoOffset) {
+		cfg.BackgroundConfig.VideoOffset = 0
+	}
+	if cfg.BackgroundConfig.TimelineFrom != 1 {
+		cfg.BackgroundConfig.TimelineFrom = 0
+	}
+	// 启用图片和启用视频互斥
+	if cfg.BackgroundConfig.VideoEnable {
+		cfg.BackgroundConfig.ImageEnable = false
+	}
+	if cfg.TrailConfig.MaxRadius <= 0 || math.IsNaN(cfg.TrailConfig.MaxRadius) {
+		cfg.TrailConfig.MaxRadius = 2210
 	}
 	if cfg.VideoConfig.ShrinkTime < 0 || math.IsNaN(cfg.VideoConfig.ShrinkTime) {
 		cfg.VideoConfig.ShrinkTime = 0
@@ -479,6 +543,14 @@ func loadEditerConfig(path string) *RotaenoEditerConfig {
 	if err := json.Unmarshal(data, cfg); err != nil {
 		cfg.VideoConfig = defaultVideoConfig()
 		return cfg
+	}
+	// 老配置里没有音量字段，Unmarshal 出来是 0，但 0 是合法的静音值，不能拿它当“没写过”。
+	// 所以看原始 JSON 里有没有这两个键，没有就按默认的 100% 补上。
+	if !bytes.Contains(data, []byte(`"volume"`)) {
+		cfg.VideoConfig.VideoConfig.Volume = 1
+	}
+	if !bytes.Contains(data, []byte(`"videoVolume"`)) {
+		cfg.VideoConfig.BackgroundConfig.VideoVolume = 1
 	}
 	// 老版本的配置文件里没有新增的配置项，这里补齐默认值
 	if cfg.VideoConfig.GlobalConfig.Width == 0 && cfg.VideoConfig.GlobalConfig.Height == 0 {

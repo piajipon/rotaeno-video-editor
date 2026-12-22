@@ -2,8 +2,10 @@ package main
 
 // 本文件校验仓库里的 CI 配置文件能被正确解析，并且关键字段没写错。
 //
-// 流水线配置写坏时，Gitee Go / GitHub Actions 只会给一句很模糊的报错（甚至静默不触发），
+// 流水线配置写坏时 GitHub Actions 只会给一句很模糊的报错（甚至静默不触发），
 // 先在本地用 yaml 解析器挡一道，成本很低。
+// 现在 Windows 和 macOS 都在 GitHub Actions 上打包（原来的 Gitee Go Windows 流水线已删除），
+// 两个平台都会出完整版（带 ffmpeg / ffprobe）和精简版（-noffmpeg）两种包。
 
 import (
 	"bytes"
@@ -42,92 +44,6 @@ func dig(node any, keys ...string) any {
 	return node
 }
 
-// TestGiteeWorkflowYAML 校验 Gitee Go 的流水线配置
-func TestGiteeWorkflowYAML(t *testing.T) {
-	path := filepath.Join(".workflow", "build-windows.yml")
-	doc := loadYAML(t, path)
-
-	if name, _ := doc["name"].(string); name != "build-windows" {
-		t.Fatalf("流水线标识不对：%v（同仓库内必须唯一，且只能用小写字母/数字/中划线）", doc["name"])
-	}
-	if display, _ := doc["displayName"].(string); display == "" {
-		t.Fatal("缺少 displayName")
-	}
-
-	// 触发条件：master 分支 push
-	branches := dig(doc, "triggers", "push", "branches", "precise")
-	list, ok := branches.([]any)
-	if !ok || len(list) == 0 {
-		t.Fatalf("没有配置 push 触发的分支：%v", branches)
-	}
-	if list[0] != "master" {
-		t.Fatalf("触发分支应该是 master，实际是 %v", list[0])
-	}
-	if trigger, _ := dig(doc, "triggers", "trigger").(string); trigger != "auto" {
-		t.Fatalf("triggers.trigger 应该是 auto，实际是 %v", dig(doc, "triggers", "trigger"))
-	}
-
-	// 阶段与步骤
-	// 注意：每个阶段的 name/displayName/strategy/trigger/steps 都直接挂在 stages 的列表项下，
-	// 不能再套一层 stage:。套了的话 Gitee Go 会报
-	// “[配置结构错误] 位置: stages[0].steps - stages[0] 的 steps 配置缺失或格式错误”。
-	stages, ok := dig(doc, "stages").([]any)
-	if !ok || len(stages) == 0 {
-		t.Fatal("没有配置 stages")
-	}
-	stage := stages[0]
-	if dig(stage, "stage") != nil {
-		t.Fatal("stages 的列表项下不能再套 stage:，name/displayName/steps 要直接写在列表项里")
-	}
-	if name, _ := dig(stage, "name").(string); name == "" {
-		t.Fatal("阶段缺少 name")
-	}
-	stepList, ok := dig(stage, "steps").([]any)
-	if !ok || len(stepList) < 2 {
-		t.Fatalf("steps 必须直接放在阶段列表项下，实际取到：%v", dig(stage, "steps"))
-	}
-
-	build := stepList[0]
-	if step, _ := dig(build, "step").(string); step != "build@gcc" {
-		t.Fatalf("第一个任务应该是 build@gcc，实际是 %v", dig(build, "step"))
-	}
-	commands, _ := dig(build, "commands").(string)
-	for _, want := range []string{"CGO_ENABLED=1", "GOOS=windows", "x86_64-w64-mingw32-gcc", "go build"} {
-		if !contains(commands, want) {
-			t.Fatalf("构建脚本里缺少关键内容 %q", want)
-		}
-	}
-	// 产物路径要和下游“上传制品”的 dependArtifact 对应
-	artifactPath := dig(build, "artifacts")
-	artifacts, ok := artifactPath.([]any)
-	if !ok || len(artifacts) == 0 {
-		t.Fatal("构建任务没有声明 artifacts")
-	}
-	paths, _ := dig(artifacts[0], "path").([]any)
-	if len(paths) == 0 || paths[0] != "./dist" {
-		t.Fatalf("artifacts.path 不对：%v", dig(artifacts[0], "path"))
-	}
-	artifactName, _ := dig(artifacts[0], "name").(string)
-
-	publish := stepList[1]
-	if step, _ := dig(publish, "step").(string); step != "publish@general_artifacts" {
-		t.Fatalf("第二个任务应该是 publish@general_artifacts，实际是 %v", dig(publish, "step"))
-	}
-	// 同一阶段内的任务默认并行执行，必须显式依赖编译任务，否则上传时产物还没生成
-	if depends, _ := dig(publish, "dependsOn").(string); depends != "build_windows_zip" {
-		t.Fatalf("上传制品必须依赖编译任务（dependsOn: build_windows_zip），实际是 %v", dig(publish, "dependsOn"))
-	}
-	if depends, _ := dig(build, "name").(string); depends != "build_windows_zip" {
-		t.Fatalf("编译任务的 name 应该和 dependsOn 一致，实际是 %v", dig(build, "name"))
-	}
-	if depend, _ := dig(publish, "dependArtifact").(string); depend != artifactName {
-		t.Fatalf("上传制品依赖的产物名（%v）与构建任务声明的（%v）不一致", depend, artifactName)
-	}
-	if !contains(commands, `"dist/`) {
-		t.Fatal("构建脚本应该把产物放在 dist 目录下（与 artifacts.path 的 ./dist 对应）")
-	}
-}
-
 // TestGitHubWorkflowYAML 校验 macOS 的 GitHub Actions 配置
 func TestGitHubWorkflowYAML(t *testing.T) {
 	path := filepath.Join(".github", "workflows", "build-macos.yml")
@@ -156,7 +72,7 @@ func TestGitHubWorkflowYAML(t *testing.T) {
 		t.Fatalf("runs-on 应该是 macos-latest（避免依赖特定架构的 runner），实际是 %v", runner)
 	}
 	if dig(job, "strategy") != nil {
-		t.Fatal("不需要 matrix：一台 macOS 机器用 --arch=both 就能出两个包")
+		t.Fatal("不需要 matrix：一台 macOS 机器用 --arch=both 就能出两个架构的包")
 	}
 
 	// 步骤里必须调用 build.sh 并上传 zip
@@ -185,6 +101,89 @@ func TestGitHubWorkflowYAML(t *testing.T) {
 	}
 	if !contains(allScript, "chmod +x build.sh") {
 		t.Fatal("从 Windows 提交上来时 build.sh 可能会丢可执行位，脚本里应该补 chmod")
+	}
+	// 编译步骤用 continue-on-error + 末尾兜底失败，避免“半成品却绿色通过”
+	if !contains(allScript, "exit 1") {
+		t.Fatal("应该有一段在编译失败时把任务标记为失败的兜底逻辑")
+	}
+}
+
+// TestGitHubWindowsWorkflowYAML 校验 Windows 的 GitHub Actions 配置。
+// windows-latest 的镜像自带 mingw 的 gcc，Fyne 的 Windows 端（cgo）可以直接原生编译。
+func TestGitHubWindowsWorkflowYAML(t *testing.T) {
+	path := filepath.Join(".github", "workflows", "build-windows.yml")
+	doc := loadYAML(t, path)
+
+	// 触发条件：master 分支 push
+	branches := dig(doc, "on", "push", "branches")
+	list, ok := branches.([]any)
+	if !ok || len(list) == 0 || list[0] != "master" {
+		t.Fatalf("push 触发分支应该包含 master：%v", branches)
+	}
+
+	jobs := dig(doc, "jobs")
+	if jobs == nil {
+		t.Fatal("没有配置 jobs")
+	}
+	job := dig(jobs, "build-windows")
+	if job == nil {
+		t.Fatal("没有 build-windows 任务")
+	}
+	runner, _ := dig(job, "runs-on").(string)
+	if runner != "windows-latest" {
+		t.Fatalf("runs-on 应该是 windows-latest，实际是 %v", runner)
+	}
+	if dig(job, "strategy") != nil {
+		t.Fatal("不需要 matrix：一个 Windows runner 就能出完整版和精简版两个包")
+	}
+
+	stepsRaw, ok := dig(job, "steps").([]any)
+	if !ok || len(stepsRaw) == 0 {
+		t.Fatal("build-windows 没有 steps")
+	}
+	allScript := ""
+	hasUpload := false
+	hasSetupGo := false
+	for _, step := range stepsRaw {
+		run, _ := dig(step, "run").(string)
+		allScript += run
+		if uses, _ := dig(step, "uses").(string); contains(uses, "setup-go") {
+			hasSetupGo = true
+		}
+		if uses, _ := dig(step, "uses").(string); contains(uses, "upload-artifact") {
+			hasUpload = true
+			if condition, _ := dig(step, "if").(string); condition != "always()" {
+				t.Fatalf("上传步骤应该用 if: always()，实际是 %v", dig(step, "if"))
+			}
+			artifactPath, _ := dig(step, "with", "path").(string)
+			if artifactPath != "build/*.zip" {
+				t.Fatalf("上传的产物应该是 build/*.zip（完整版和精简版都在里面），实际是 %v", artifactPath)
+			}
+		}
+	}
+	if !hasSetupGo {
+		t.Fatal("没有安装 Go 的步骤（actions/setup-go）")
+	}
+	// 内联脚本不能用 shell: powershell：GitHub 写出的临时 .ps1 没有 BOM，
+	// Windows PowerShell 5.1 会按 ANSI 解码，中文变乱码后直接语法错误。
+	for _, step := range stepsRaw {
+		if shell, _ := dig(step, "shell").(string); shell == "powershell" {
+			t.Fatal("Windows workflow 里不能用 shell: powershell（5.1 读无 BOM 的 UTF-8 脚本会乱码），请用 shell: pwsh")
+		}
+	}
+	if !hasUpload {
+		t.Fatal("没有上传产物的步骤")
+	}
+	// 打包逻辑必须和本地一致：调用 build.ps1（它会出完整版 + 精简版两个 zip）
+	if !contains(allScript, "build.ps1") {
+		t.Fatal("Windows 流水线应该调用 build.ps1 打包（和本地 build.bat 用同一份脚本）")
+	}
+	if !contains(allScript, "-ExecutionPolicy Bypass") {
+		t.Fatal("应该用 -ExecutionPolicy Bypass 显式运行 build.ps1，避免 runner 的执行策略拦住脚本")
+	}
+	// Fyne 依赖 cgo：要先确认 gcc 在（没有就装 mingw）
+	if !contains(allScript, "gcc") || !contains(allScript, "mingw") {
+		t.Fatal("应该检查 gcc 是否可用（没有的话要装 mingw，cgo 编译需要它）")
 	}
 	// 编译步骤用 continue-on-error + 末尾兜底失败，避免“半成品却绿色通过”
 	if !contains(allScript, "exit 1") {
@@ -240,11 +239,48 @@ func TestBuildScriptPortable(t *testing.T) {
 	}
 }
 
+// TestPackageFlavors 检查两个打包脚本都会出「带 ffmpeg 工具」和「不带 ffmpeg」两种包。
+//
+// 需求：所有打包都分两类，本地脚本和远程流水线都一样。
+// 预览已经改成直接用系统默认播放器打开，不再需要 ffplay，所以包里也不应该再带它。
+func TestPackageFlavors(t *testing.T) {
+	ps, err := os.ReadFile("build.ps1")
+	if err != nil {
+		t.Fatalf("读取 build.ps1 失败: %s", err)
+	}
+	psText := string(ps)
+	for _, want := range []string{"ffprobe.exe", "-noffmpeg", "Rotaeno视频编辑器-windows-x64-v"} {
+		if !contains(psText, want) {
+			t.Fatalf("build.ps1 里缺少 %q（要出完整版 / 精简版两个 zip）", want)
+		}
+	}
+	if contains(psText, "ffplay") {
+		t.Fatal("build.ps1 里不应该再有 ffplay（预览改用系统默认播放器了）")
+	}
+	sh, err := os.ReadFile("build.sh")
+	if err != nil {
+		t.Fatalf("读取 build.sh 失败: %s", err)
+	}
+	shText := string(sh)
+	for _, want := range []string{"ffprobe", "-noffmpeg", "for flavor in full lite"} {
+		if !contains(shText, want) {
+			t.Fatalf("build.sh 里缺少 %q（要出完整版 / 精简版两个 zip）", want)
+		}
+	}
+	if contains(shText, "ffplay") {
+		t.Fatal("build.sh 里不应该再有 ffplay（预览改用系统默认播放器了）")
+	}
+	// Gitee Go 的流水线已经取消，配置目录不应该还在
+	if _, err := os.Stat(".workflow"); err == nil {
+		t.Fatal("Gitee Go 的 .workflow 目录还在（已改用 GitHub Actions）")
+	}
+}
+
 // TestVersionSingleSource 版本号只能写在根目录的 VERSION 文件里。
 //
-// 以前 build.ps1、build.sh、Gitee 的 yml 各写一份，改版本时漏掉一个就会发出
+// 以前 build.ps1、build.sh、流水线 yml 各写一份，改版本时漏掉一个就会发出
 // 文件名和实际内容对不上的包，所以这里把“单一来源”钉死：
-// 三个出包的地方都读 VERSION，自己不许再写死版本号。
+// 出包的两个脚本都读 VERSION，自己不许再写死版本号。
 func TestVersionSingleSource(t *testing.T) {
 	raw, err := os.ReadFile("VERSION")
 	if err != nil {
@@ -268,7 +304,6 @@ func TestVersionSingleSource(t *testing.T) {
 	}{
 		{"build.sh", "VERSION_FILE"},
 		{"build.ps1", "$versionFile"},
-		{filepath.Join(".workflow", "build-windows.yml"), "< VERSION"},
 	}
 	for _, item := range readers {
 		data, err := os.ReadFile(item.file)
