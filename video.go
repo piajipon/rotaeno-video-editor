@@ -332,6 +332,12 @@ func ffprobePath() string {
 // 这两个外部程序是程序能正常工作的前提，缺失时要在界面上给出明确提示，
 // 而不是让用户对着一片黑色的预览框发呆。
 func checkTools() ([]string, error) {
+	// 手机版目前只完成了编译 / 打包：媒体处理还是桌面那套“调用外部 ffmpeg 程序”的写法，
+	// 而 iOS 不允许启动子进程、Android 上也没有这样的可执行文件可调。
+	// 这里先给一句明确的提示，而不是报一个让人摸不着头脑的“无法运行 ffmpeg”。
+	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
+		return nil, errors.New("手机版目前只支持编译和打包，视频处理（ffmpeg）还没有移植过来")
+	}
 	versions := make([]string, 0, 2)
 	for _, name := range []string{"ffmpeg", "ffprobe"} {
 		path := toolPath(name)

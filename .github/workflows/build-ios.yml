@@ -1,0 +1,122 @@
+name: 构建 iOS 包（未签名）
+
+# iOS 不能在 Windows / Linux 上编译：这里用 GitHub Actions 的 macOS 构建机（自带 Xcode）。
+# Fyne 官方打包命令 fyne package -os ios 需要用 Apple 开发者证书和描述文件来签名，
+# 公开 CI 上没有证书，所以这里改成自己 go build + 组 .app 的「未签名」包：
+# 能验证代码能编过，但装到真机 / 上架还需要用 Apple 开发者账号再签名
+# （或者把证书、描述文件放进仓库 secrets 后改用 fyne package -os ios）。
+#
+# iOS 的编译环境变量照 Fyne 打包工具的做法：GOOS=ios GOARCH=arm64 CGO_ENABLED=1，
+# CC 用 xcrun 找出来的 iphoneos clang，CGO_CFLAGS 里带 -isysroot 和 -miphoneos-version-min。
+# 注意 GOOS=ios 同时满足 darwin 的构建约束，所以 platform_darwin.go 的 tag 写了 !ios。
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      # 手机端 ffmpeg 静态库随仓库放在 mobile/ffmpeg/ 下（zip 里的 tar.gz），解出来给 cgo 用
+      - name: 解出 iOS 版 ffmpeg 静态库
+        run: |
+          set -euo pipefail
+          mkdir -p mobile/ffmpeg/ios
+          unzip -o -q mobile/ffmpeg/ffmpeg-ios-arm64.zip -d mobile/ffmpeg/ios
+          tar -xzf mobile/ffmpeg/ios/ffmpeg-ios-arm64.tar.gz -C mobile/ffmpeg/ios
+          ls mobile/ffmpeg/ios/lib/libav*.a | head -3
+          echo "CGO_CFLAGS=-I$PWD/mobile/ffmpeg/ios/include" >> "$GITHUB_ENV"
+          echo "CGO_LDFLAGS=-L$PWD/mobile/ffmpeg/ios/lib -lavformat -lavcodec -lavfilter -lavutil -lswscale -lswresample -lz -lm -liconv" >> "$GITHUB_ENV"
+
+      - name: 编译 iOS 可执行文件并组装 .app（未签名）
+        id: build
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          VERSION="$(tr -d '\r\n' < VERSION)"
+          APP="build/ios/Rotaeno视频编辑器.app"
+          rm -rf build/ios
+          mkdir -p "$APP"
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CLANG="$(xcrun --sdk iphoneos --find clang)"
+          export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
+          export CC="$CLANG" CXX="${CLANG}++"
+          export CGO_CFLAGS="-isysroot $SDK -miphoneos-version-min=14.0 -arch arm64"
+          export CGO_CXXFLAGS="$CGO_CFLAGS"
+          export CGO_LDFLAGS="$CGO_CFLAGS"
+          go build -trimpath -ldflags '-s -w' -o "$APP/main" .
+          cat > "$APP/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleExecutable</key>
+            <string>main</string>
+            <key>CFBundleIdentifier</key>
+            <string>piajipon.rotaeno_editer</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>Rotaeno视频编辑器</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>$VERSION</string>
+            <key>CFBundleSignature</key>
+            <string>????</string>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>LSRequiresIPhoneOS</key>
+            <true/>
+            <key>UILaunchScreen</key>
+            <dict/>
+            <key>UIRequiredDeviceCapabilities</key>
+            <array>
+              <string>arm64</string>
+            </array>
+            <key>UIRequiresFullScreen</key>
+            <true/>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationPortrait</string>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+          </dict>
+          </plist>
+          PLIST
+          ditto -c -k --keepParent "$APP" "build/RotaenoVideoEditor-iOS-arm64-v$VERSION-unsigned.zip"
+          ls -lh build/*.zip
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rotaeno-iOS
+          path: build/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      # 上面的编译用了 continue-on-error，这里把失败状态还原，
+      # 保证“有包上传但编译其实失败了”不会伪装成绿色通过。
+      - name: 编译失败则标记任务失败
+        if: steps.build.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "编译失败，详情见上一步日志。" >&2
+          exit 1

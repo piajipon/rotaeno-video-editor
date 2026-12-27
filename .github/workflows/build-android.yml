@@ -1,0 +1,87 @@
+name: 构建 Android 发布包
+
+# Android 包在 GitHub Actions 的 Ubuntu 构建机上打。
+# ubuntu-latest 镜像自带 Android SDK（ANDROID_HOME）和默认的 Android NDK（ANDROID_NDK_HOME），
+# 用 Fyne 官方打包工具 fyne package -os android 生成 APK（Fyne 会自己用调试签名把它签好）。
+#
+# 注意：手机版的媒体处理（ffmpeg）还没有移植，这个包目前只能打开界面，见 README 8.6。
+
+on:
+  push:
+    branches:
+      - master
+  # 也可以在网页上手动点 “Run workflow”
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      # runner 上一般已经有 SDK 和 NDK（环境变量也是设好的）。万一没有，用 sdkmanager 装一份 NDK。
+      - name: 确认 Android SDK / NDK
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-}"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-}"
+          test -d "${ANDROID_HOME:-}" || { echo "没有 Android SDK（ANDROID_HOME 未设置）" >&2; exit 1; }
+          if [ ! -d "${ANDROID_NDK_HOME:-}" ]; then
+            echo "没有 Android NDK，用 sdkmanager 装一个"
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.3.13750724" > /dev/null
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
+          fi
+          ls "$ANDROID_HOME/build-tools" | tail -1
+
+      - name: 安装 fyne 打包工具
+        run: go install fyne.io/tools/cmd/fyne@v1.7.5
+
+      # 手机端 ffmpeg 静态库（include/ + lib/*.a）随仓库放在 mobile/ffmpeg/ 下（zip 里的 tar.gz），
+      # 解出来把 CGO 的 include / 链接参数告诉后面的 cgo 编译（媒体层用）。
+      - name: 解出 Android 版 ffmpeg 静态库
+        run: |
+          set -euo pipefail
+          mkdir -p mobile/ffmpeg/android
+          unzip -o -q mobile/ffmpeg/ffmpeg-android-arm64.zip -d mobile/ffmpeg/android
+          tar -xzf mobile/ffmpeg/android/ffmpeg-android-arm64.tar.gz -C mobile/ffmpeg/android
+          ls mobile/ffmpeg/android/lib/libav*.a | head -3
+          echo "CGO_CFLAGS=-I$PWD/mobile/ffmpeg/android/include" >> "$GITHUB_ENV"
+          echo "CGO_LDFLAGS=-L$PWD/mobile/ffmpeg/android/lib -lavformat -lavcodec -lavfilter -lavutil -lswscale -lswresample -lx264 -lz -lm" >> "$GITHUB_ENV"
+
+      - name: 编译 Android 安装包
+        id: build
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          VERSION="$(tr -d '\r\n' < VERSION)"
+          fyne package -os android -name "Rotaeno视频编辑器" -app-id piajipon.rotaeno_editer \
+            -icon icon.png -app-version "$VERSION" -app-build 1
+          ls -lh ./*.apk
+          mkdir -p build/android
+          mv ./*.apk "build/android/RotaenoVideoEditor-Android-v$VERSION.apk"
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rotaeno-Android
+          path: build/android/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # 上面的编译用了 continue-on-error，这里把失败状态还原，
+      # 保证“有包上传但编译其实失败了”不会伪装成绿色通过。
+      - name: 编译失败则标记任务失败
+        if: steps.build.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "编译失败，详情见上一步日志。" >&2
+          exit 1

@@ -1,4 +1,6 @@
-﻿v2.0.0
+v2.0.0
+新增 Android / iOS 的编译打包（GitHub Actions：build-android.yml / build-ios.yml），Windows / macOS 打包不变
+手机版目前只能编译并看到界面，视频处理（ffmpeg）尚未移植
 背景可设为视频，即手元和录屏可一起编辑
 增加预览功能
 输出视频加速

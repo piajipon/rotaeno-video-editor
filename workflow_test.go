@@ -191,6 +191,116 @@ func TestGitHubWindowsWorkflowYAML(t *testing.T) {
 	}
 }
 
+// TestGitHubAndroidWorkflowYAML 校验 Android 的 GitHub Actions 配置。
+// Android 在 ubuntu-latest 上打（镜像自带 Android SDK / NDK），用 fyne package -os android 出 APK。
+func TestGitHubAndroidWorkflowYAML(t *testing.T) {
+	path := filepath.Join(".github", "workflows", "build-android.yml")
+	doc := loadYAML(t, path)
+
+	branches := dig(doc, "on", "push", "branches")
+	list, ok := branches.([]any)
+	if !ok || len(list) == 0 || list[0] != "master" {
+		t.Fatalf("push 触发分支应该包含 master：%v", branches)
+	}
+	job := dig(doc, "jobs", "build-android")
+	if job == nil {
+		t.Fatal("没有 build-android 任务")
+	}
+	if runner, _ := dig(job, "runs-on").(string); runner != "ubuntu-latest" {
+		t.Fatalf("runs-on 应该是 ubuntu-latest（镜像自带 Android SDK / NDK），实际是 %v", runner)
+	}
+	stepsRaw, ok := dig(job, "steps").([]any)
+	if !ok || len(stepsRaw) == 0 {
+		t.Fatal("build-android 没有 steps")
+	}
+	allScript := ""
+	hasUpload, hasSetupGo := false, false
+	for _, step := range stepsRaw {
+		run, _ := dig(step, "run").(string)
+		allScript += run
+		if uses, _ := dig(step, "uses").(string); contains(uses, "setup-go") {
+			hasSetupGo = true
+		}
+		if uses, _ := dig(step, "uses").(string); contains(uses, "upload-artifact") {
+			hasUpload = true
+			if condition, _ := dig(step, "if").(string); condition != "always()" {
+				t.Fatalf("上传步骤应该用 if: always()，实际是 %v", dig(step, "if"))
+			}
+			if artifactPath, _ := dig(step, "with", "path").(string); artifactPath != "build/android/*.apk" {
+				t.Fatalf("上传的产物应该是 build/android/*.apk，实际是 %v", artifactPath)
+			}
+		}
+	}
+	if !hasSetupGo {
+		t.Fatal("没有安装 Go 的步骤（actions/setup-go）")
+	}
+	if !hasUpload {
+		t.Fatal("没有上传产物的步骤")
+	}
+	for _, want := range []string{"fyne package -os android", "app-id", "ANDROID_NDK_HOME"} {
+		if !contains(allScript, want) {
+			t.Fatalf("Android workflow 的脚本里缺少 %q", want)
+		}
+	}
+	if !contains(allScript, "exit 1") {
+		t.Fatal("应该有一段在编译失败时把任务标记为失败的兜底逻辑")
+	}
+}
+
+// TestGitHubIOSWorkflowYAML 校验 iOS 的 GitHub Actions 配置。
+// iOS 只能在 macOS 上编（macos-latest 自带 Xcode）。没有 Apple 证书就出未签名的 .app zip；
+// 编译环境变量照 Fyne 的 iOS 打包来（GOOS=ios、xcrun 找 iphoneos clang 和 SDK）。
+func TestGitHubIOSWorkflowYAML(t *testing.T) {
+	path := filepath.Join(".github", "workflows", "build-ios.yml")
+	doc := loadYAML(t, path)
+
+	branches := dig(doc, "on", "push", "branches")
+	list, ok := branches.([]any)
+	if !ok || len(list) == 0 || list[0] != "master" {
+		t.Fatalf("push 触发分支应该包含 master：%v", branches)
+	}
+	job := dig(doc, "jobs", "build-ios")
+	if job == nil {
+		t.Fatal("没有 build-ios 任务")
+	}
+	if runner, _ := dig(job, "runs-on").(string); runner != "macos-latest" {
+		t.Fatalf("runs-on 应该是 macos-latest（自带 Xcode），实际是 %v", runner)
+	}
+	stepsRaw, ok := dig(job, "steps").([]any)
+	if !ok || len(stepsRaw) == 0 {
+		t.Fatal("build-ios 没有 steps")
+	}
+	allScript := ""
+	hasUpload, hasSetupGo := false, false
+	for _, step := range stepsRaw {
+		run, _ := dig(step, "run").(string)
+		allScript += run
+		if uses, _ := dig(step, "uses").(string); contains(uses, "setup-go") {
+			hasSetupGo = true
+		}
+		if uses, _ := dig(step, "uses").(string); contains(uses, "upload-artifact") {
+			hasUpload = true
+			if condition, _ := dig(step, "if").(string); condition != "always()" {
+				t.Fatalf("上传步骤应该用 if: always()，实际是 %v", dig(step, "if"))
+			}
+		}
+	}
+	if !hasSetupGo {
+		t.Fatal("没有安装 Go 的步骤（actions/setup-go）")
+	}
+	if !hasUpload {
+		t.Fatal("没有上传产物的步骤")
+	}
+	for _, want := range []string{"GOOS=ios", "GOARCH=arm64", "CGO_ENABLED=1", "xcrun --sdk iphoneos", "go build", "Info.plist", "ditto -c -k"} {
+		if !contains(allScript, want) {
+			t.Fatalf("iOS workflow 的脚本里缺少 %q", want)
+		}
+	}
+	if !contains(allScript, "exit 1") {
+		t.Fatal("应该有一段在编译失败时把任务标记为失败的兜底逻辑")
+	}
+}
+
 // contains 简单的子串判断（避免为了一个函数引入 strings 之外的依赖）
 func contains(text, sub string) bool {
 	if len(sub) == 0 || len(text) < len(sub) {

@@ -225,11 +225,25 @@ func (w *RotaenoEditerWindow) highlightSelectVideo(highlight bool) {
 // defaultConfigPath 返回配置文件路径：
 //   - Windows：可执行文件旁边有 ffmpeg 目录（说明是打包后的绿色版）时配置就放在那里，
 //     否则（例如 go run 调试）放在当前工作目录；
-//   - macOS：一律放在 ~/Library/Application Support/Rotaeno视频编辑器/。
+//   - macOS / iOS：放在 ~/Library/Application Support/Rotaeno视频编辑器/。
 //     因为 macOS 版本是 .app 包，往包里写文件会破坏代码签名（下次启动会被系统拦下）；
+//   - Android：放在应用自己的私有文件目录（Fyne 的 Android 驱动把它设在 FILESDIR 环境变量里；
+//     Android 上拿不到可用的 HOME，os.UserConfigDir 用不了）；
 //   - 其它平台：和 Windows 一样优先放在程序目录。
 func defaultConfigPath() string {
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "android" {
+		base := os.Getenv("FILESDIR")
+		if base == "" {
+			base = os.Getenv("TMPDIR")
+		}
+		if base != "" {
+			dir := filepath.Join(base, "Rotaeno视频编辑器")
+			if err := os.MkdirAll(dir, 0o755); err == nil {
+				return filepath.Join(dir, "config.json")
+			}
+		}
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
 		if base, err := os.UserConfigDir(); err == nil {
 			dir := filepath.Join(base, "Rotaeno视频编辑器")
 			if err := os.MkdirAll(dir, 0o755); err == nil {
