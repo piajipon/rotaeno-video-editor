@@ -20,6 +20,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,6 +91,7 @@ type videoEncoder struct {
 	// 可变帧率视频的时间表：每一帧的开始时间 + 最后一帧的结束时间（秒）。
 	// 非空时编码完成后会改写 MP4 里的时间表，让每帧的显示时间和原视频完全一致。
 	frameEdges []float64
+	mob        *mobileVideoEncoder // 手机端走 cgo 编码器，这个非空时下面的 cmd/stdin 都不用了
 }
 
 // newVideoEncoder 启动 ffmpeg 编码进程。
@@ -96,6 +99,9 @@ type videoEncoder struct {
 // 编码完成后再用 patchMP4VideoTimes 把每帧时长精确改写成原视频的时间。
 // 返回的 frameEdges 为 nil 时就是普通的固定帧率输出。
 func newVideoEncoder(width, height int, fps float64, audioPath, outputPath string, frameEdges []float64) (*videoEncoder, error) {
+	if mobileMedia {
+		return newMobileVideoEncoder(width, height, fps, audioPath, outputPath, frameEdges)
+	}
 	tempPath := outputPath + ".tmp.mp4"
 	args := []string{
 		"-y",
@@ -159,6 +165,9 @@ func newVideoEncoder(width, height int, fps float64, audioPath, outputPath strin
 
 // WriteFrame 写入一帧画面
 func (e *videoEncoder) WriteFrame(img *image.RGBA) error {
+	if e.mob != nil {
+		return e.mob.writeFrame(img)
+	}
 	if e.closed {
 		return errors.New("编码器已经关闭")
 	}
@@ -174,6 +183,9 @@ func (e *videoEncoder) WriteFrame(img *image.RGBA) error {
 
 // Close 结束编码。success 为 false 时会杀掉进程并删除半成品
 func (e *videoEncoder) Close(success bool) error {
+	if e.mob != nil {
+		return e.mob.close(success)
+	}
 	if e.closed {
 		return nil
 	}
@@ -332,6 +344,13 @@ func (m *RotaenoVideoManager) sendOutputFinal(info OutputInfo) {
 // preview 为 true 时这是「预览」输出（只输出开头一段），进度和结束后的处理跟正式输出不同。
 func (m *RotaenoVideoManager) runOutput(outputFile string, fromIndex, toIndex int, preview bool) {
 	defer func() {
+		// 后台输出协程里万一 panic，不能让它直接带走整个 App：记日志并把错误发回界面
+		if recovered := recover(); recovered != nil {
+			stack := debug.Stack()
+			m.log.Error("output panic: %v\n%s", recovered, stack)
+			fmt.Fprintf(os.Stderr, "output panic: %v\n%s\n", recovered, stack)
+			m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Message: fmt.Sprintf("输出异常: %v", recovered)})
+		}
 		// 兜底：无论怎么退出都不要卡在“正在输出”状态
 		m.mutex.Lock()
 		m.outputing = false
@@ -367,8 +386,13 @@ func (m *RotaenoVideoManager) runOutput(outputFile string, fromIndex, toIndex in
 		steps = append(steps, hdr)
 	}
 	rotate := m.config.VideoConfig.Rotate
-	if filter := rotateFilter(rotate); filter != "" {
-		steps = append(steps, filter)
+	mainRotation := m.meta.Rotation
+	if !mobileMedia {
+		// 手机端没有把 transpose 滤镜放进 steps：旋转由 mobileNewFrameReader 解码后在 Go 里做，
+		// 这里再放一遍会转两次。steps 里只留 HDR 还原。
+		if filter := rotateFilter(rotate); filter != "" {
+			steps = append(steps, filter)
+		}
 	}
 	mainW, mainH := m.meta.Width, m.meta.Height
 	bgW, bgH, bgPath := 0, 0, ""
@@ -450,7 +474,9 @@ func (m *RotaenoVideoManager) runOutput(outputFile string, fromIndex, toIndex in
 		if mainBase > 0 {
 			mainSeek = mainTimes[mainBase]
 		}
-		mainReader, err = newFrameReader(inputFile, mainW, mainH, strings.Join(steps, ","), mainSeek)
+		// 传进去的 rotate 是「画面最终要顺时针转多少度」：meta.Rotation 是 ffprobe 的显示矩阵角度
+		// （和 ffmpeg 自己 get_rotation() 的方向相反），所以要先把自动旋转换算成 (360-meta.Rotation)%360。
+		mainReader, err = newFrameReader(inputFile, mainW, mainH, strings.Join(steps, ","), mainSeek, ((360-mainRotation)%360+rotate)%360)
 		if err != nil {
 			encoder.Close(false)
 			m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Message: "读取主视频失败: " + err.Error()})
@@ -464,7 +490,7 @@ func (m *RotaenoVideoManager) runOutput(outputFile string, fromIndex, toIndex in
 		if bgBase > 0 {
 			bgSeek = bg.times[bgBase]
 		}
-		bgReader, err = newFrameReader(bgPath, bgW, bgH, "", bgSeek)
+		bgReader, err = newFrameReader(bgPath, bgW, bgH, "", bgSeek, (360-bg.meta.Rotation)%360)
 		if err != nil {
 			encoder.Close(false)
 			m.sendOutputFinal(OutputInfo{Preview: preview, Done: true, Message: "读取背景视频失败: " + err.Error()})
@@ -501,6 +527,24 @@ func (m *RotaenoVideoManager) runOutput(outputFile string, fromIndex, toIndex in
 		}
 		written++
 		m.sendOutputProgress(OutputInfo{Frame: written, Total: total, Image: img, Preview: preview})
+		// 手机端每 120 帧往日志 / logcat 记一次内存，方便排查输出一段时间后被系统杀掉的问题
+		if mobileMedia && written%120 == 0 {
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			rss := ""
+			if data, err := os.ReadFile("/proc/self/status"); err == nil {
+				for _, line := range strings.Split(string(data), "\n") {
+					if strings.HasPrefix(line, "VmRSS:") {
+						rss = " " + strings.TrimSpace(line)
+						break
+					}
+				}
+			}
+			msg := fmt.Sprintf("output progress: frame=%d/%d heap=%.1fMB sys=%.1fMB%s", written, total,
+				float64(ms.HeapAlloc)/(1024*1024), float64(ms.Sys)/(1024*1024), rss)
+			m.log.Info("%s", msg)
+			fmt.Fprintln(os.Stderr, msg)
+		}
 	}
 
 	if writeErr != nil {
@@ -544,6 +588,9 @@ func (m *RotaenoVideoManager) runOutput(outputFile string, fromIndex, toIndex in
 //
 // 落在输出时间范围之外的部分用 atrim 裁掉，按各自音量缩放（volume）再混合（amix normalize=0 只相加不衰减）。
 func (m *RotaenoVideoManager) buildOutputAudio(tempDir string, mainVolume, bgVolume, offset float64, fromBg bool, duration, fromTime float64, bgPath string, bgHasAudio bool) (string, error) {
+	if mobileMedia {
+		return m.mobileBuildOutputAudio(tempDir, mainVolume, bgVolume, offset, fromBg, duration, fromTime, bgPath, bgHasAudio)
+	}
 	output := filepath.Join(tempDir, "audio.m4a")
 	if !fromBg && mainVolume == 1 && !bgHasAudio && m.meta.HasAudio && fromTime == 0 {
 		return extractAudio(m.filePath, tempDir)
@@ -686,6 +733,9 @@ func computeOutputTiming(times []float64, duration float64) (float64, int, []flo
 // extractAudio 把原视频的音轨完整提取成临时文件。
 // 优先直接复制音轨（不损失质量），失败时再重编码成 AAC。
 func extractAudio(input, tempDir string) (string, error) {
+	if mobileMedia {
+		return mobileExtractAudio(input, tempDir)
+	}
 	output := filepath.Join(tempDir, "audio.m4a")
 	cmd := exec.Command(
 		ffmpegPath(),

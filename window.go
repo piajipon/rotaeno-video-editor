@@ -16,12 +16,14 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"io"
 	"math"
 	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,6 +95,14 @@ type RotaenoEditerWindow struct {
 	editableTarget *[]fyne.Disableable
 	// 锁定前的可用状态，用于恢复
 	lockedState []bool
+	// 手机端保存对话框返回的写入流（content:// 的，不能当文件路径）；先输出到临时文件，完成后再拷进去
+	pendingWriter fyne.URIWriteCloser
+	// 手机端最终要用的文件名（用户在程序里填的）/ 系统实际创建的文件名 / content URI / 是否需要改名
+	desiredOutputName string
+	pendingName       string
+	pendingActualName string
+	pendingURI        string
+	pendingRename     bool
 
 	// 启动时检查 ffmpeg 得到的错误信息，非空时会在窗口显示后弹窗提示
 	toolError string
@@ -139,6 +149,8 @@ func (w *RotaenoEditerWindow) addEditable(item fyne.Disableable) {
 // applyConfig 把界面上的配置同步给视频管理器
 func (w *RotaenoEditerWindow) applyConfig() {
 	w.videoManager.SetConfig(w.config.VideoConfig)
+	// 手机端关闭窗口 / 划掉进程时不一定触发 OnClosed，参数改动后立即落盘，保证下次还能读回来
+	w.saveConfig()
 }
 
 // ---------------------------------------------------------------- 通用控件
@@ -1350,9 +1362,16 @@ func (w *RotaenoEditerWindow) selectVideo() {
 		}
 		defer reader.Close()
 
-		w.config.InputFile = reader.URI().Path()
-		w.config.OutputFile = strings.TrimSuffix(w.config.InputFile, filepath.Ext(w.config.InputFile)) + "_edit.mp4"
+		w.config.InputFile = pickedFilePath(reader)
+		if mobileMedia {
+			// 手机端输入文件是临时拷贝，默认输出名用选择器里的原文件名，别把临时前缀带进去
+			inputName := reader.URI().Name()
+			w.config.OutputFile = strings.TrimSuffix(inputName, filepath.Ext(inputName)) + "_edit.mp4"
+		} else {
+			w.config.OutputFile = strings.TrimSuffix(w.config.InputFile, filepath.Ext(w.config.InputFile)) + "_edit.mp4"
+		}
 		w.labelSelectedVideo.SetText(filepath.Base(w.config.InputFile))
+		w.saveConfig()
 		w.restartReading("正在解析视频…")
 	}, w.window)
 	fileOpen.SetFilter(storage.NewExtensionFileFilter([]string{".mp4", ".m4a", ".avi", ".wmv", ".mov", ".flv", ".mkv"}))
@@ -1389,11 +1408,11 @@ func (w *RotaenoEditerWindow) selectBackgroundPicture() {
 		}
 		defer reader.Close()
 
-		path := reader.URI().Path()
+		path := pickedFilePath(reader)
 		w.config.VideoConfig.BackgroundConfig.FilePath = path
 		w.labelSelectedPic.SetText(filepath.Base(path))
 		w.videoManager.SetBackgroundImage(path)
-		w.videoManager.SetConfig(w.config.VideoConfig)
+		w.applyConfig()
 	}, w.window)
 	fileOpen.SetFilter(storage.NewExtensionFileFilter([]string{".png", ".jpg", ".jpeg", ".bmp"}))
 	filePath := "."
@@ -1417,38 +1436,139 @@ func (w *RotaenoEditerWindow) toggleOutput() {
 	w.selectOutput()
 }
 
+// pickedFilePath 把文件选择器返回的 URI 变成媒体层能用的本地文件路径。
+// Android 的选择器给的是 content:// URI（不是磁盘路径），这时把内容拷到程序临时目录里再用。
+func pickedFilePath(reader fyne.URIReadCloser) string {
+	path := reader.URI().Path()
+	if _, err := os.Stat(path); err == nil {
+		return path
+	}
+	name := reader.URI().Name()
+	if name == "" {
+		name = "picked.bin"
+	}
+	dst := filepath.Join(os.TempDir(), fmt.Sprintf("rotaeno_%d_%s", time.Now().UnixNano(), name))
+	out, err := os.Create(dst)
+	if err != nil {
+		return path
+	}
+	defer out.Close()
+	if _, err := io.Copy(out, reader); err != nil {
+		return path
+	}
+	return dst
+}
+
 // selectOutput 选择保存路径并开始输出
 func (w *RotaenoEditerWindow) selectOutput() {
+	if mobileMedia {
+		// 部分 Android ROM 的文件管理器会忽略 EXTRA_TITLE，自己给文件起名字（例如递增的数字）。
+		// 先用程序自己的输入框确定最终文件名，之后无论系统创建出什么名字，都以这个为准。
+		defaultName := filepath.Base(w.config.OutputFile)
+		if defaultName == "" || defaultName == "." {
+			defaultName = "output.mp4"
+		}
+		entry := widget.NewEntry()
+		entry.SetText(defaultName)
+		content := container.NewVBox(widget.NewLabel("导出到手机时使用的文件名："), entry)
+		dialog.NewCustomConfirm("输出文件名", "确定", "取消", content, func(ok bool) {
+			if !ok {
+				return
+			}
+			name := strings.TrimSpace(entry.Text)
+			if name == "" {
+				dialog.ShowError(errors.New("文件名不能为空"), w.window)
+				return
+			}
+			if !strings.HasSuffix(strings.ToLower(name), ".mp4") {
+				name += ".mp4"
+			}
+			w.desiredOutputName = name
+			w.showSaveDialog()
+		}, w.window).Show()
+		return
+	}
+	w.showSaveDialog()
+}
+
+// showSaveDialog 打开系统的保存位置选择器；手机端使用 desiredOutputName 作为文件名
+func (w *RotaenoEditerWindow) showSaveDialog() {
 	saveDialog := dialog.NewFileSave(func(writer fyne.URIWriteCloser, err error) {
-		if err != nil {
-			w.log.Error("open save video window failed: %s", err.Error())
-			dialog.ShowError(fmt.Errorf("打开窗口失败"), w.window)
-			return
-		}
-		if writer == nil {
-			return
-		}
-		path := writer.URI().Path()
-		writer.Close()
-		if !strings.HasSuffix(strings.ToLower(path), ".mp4") {
-			// Fyne 的保存对话框会先按用户填的名字建一个空文件（0 字节）；
-			// 真正要写的是加了 .mp4 的那个路径，把这个空文件删掉，免得留下一个大小 0 的残留
-			os.Remove(path)
-			path += ".mp4"
-		}
-		w.config.OutputFile = path
-		if err := w.videoManager.StartOutput(path); err != nil {
-			dialog.ShowError(err, w.window)
-			return
-		}
-		w.lockEdit()
-		w.buttonOutput.SetText("中断输出")
-		w.buttonOutput.Enable()
-		w.labelOutputStatus.SetText("正在输出视频…")
+		// 手机端的保存回调可能在非 UI 线程触发；统一用 fyne.Do 回到主线程后再改界面
+		fyne.Do(func() {
+			if err != nil {
+				w.log.Error("open save video window failed: %s", err.Error())
+				dialog.ShowError(fmt.Errorf("打开窗口失败"), w.window)
+				return
+			}
+			if writer == nil {
+				return
+			}
+			if mobileMedia {
+				// 手机端保存对话框给的是 content:// 的写入流，不能当文件路径：先输出到临时文件，
+				// 输出完成后再把内容拷进用户选的位置（见后面 OutputChan 的处理）。
+				path := filepath.Join(os.TempDir(), "rotaeno_output.mp4")
+				w.pendingWriter = writer
+				w.pendingName = w.desiredOutputName
+				if w.pendingName == "" {
+					w.pendingName = writer.URI().Name()
+					if w.pendingName == "" {
+						w.pendingName = "rotaeno_output.mp4"
+					}
+					if !strings.HasSuffix(strings.ToLower(w.pendingName), ".mp4") {
+						w.pendingName += ".mp4"
+					}
+				}
+				w.pendingURI = writer.URI().String()
+				actualName := writer.URI().Name()
+				if strings.HasPrefix(w.pendingURI, "content://") {
+					if n, err := contentDisplayName(w.window, w.pendingURI); err == nil && n != "" {
+						actualName = n
+					}
+				}
+				w.pendingActualName = actualName
+				w.pendingRename = w.pendingActualName != w.pendingName
+				w.log.Info("output save: desired=%q actual=%q rename=%v", w.pendingName, w.pendingActualName, w.pendingRename)
+				w.config.OutputFile = w.pendingName
+				if err := w.videoManager.StartOutput(path); err != nil {
+					w.pendingWriter = nil
+					writer.Close()
+					dialog.ShowError(err, w.window)
+					return
+				}
+				w.lockEdit()
+				w.buttonOutput.SetText("中断输出")
+				w.buttonOutput.Enable()
+				w.setScreenKeepOn(true)
+				w.labelOutputStatus.SetText("正在输出视频…（请保持本页在前台）")
+				return
+			}
+			path := writer.URI().Path()
+			writer.Close()
+			if !strings.HasSuffix(strings.ToLower(path), ".mp4") {
+				// Fyne 的保存对话框会先按用户填的名字建一个空文件（0 字节）；
+				// 真正要写的是加了 .mp4 的那个路径，把这个空文件删掉，免得留下一个大小 0 的残留
+				os.Remove(path)
+				path += ".mp4"
+			}
+			w.config.OutputFile = path
+			if err := w.videoManager.StartOutput(path); err != nil {
+				dialog.ShowError(err, w.window)
+				return
+			}
+			w.lockEdit()
+			w.buttonOutput.SetText("中断输出")
+			w.buttonOutput.Enable()
+			w.labelOutputStatus.SetText("正在输出视频…")
+		})
 	}, w.window)
 	saveDialog.SetFilter(storage.NewExtensionFileFilter([]string{".mp4"}))
-	if w.config.OutputFile != "" {
+	if mobileMedia && w.desiredOutputName != "" {
+		saveDialog.SetFileName(w.desiredOutputName)
+	} else if w.config.OutputFile != "" {
 		saveDialog.SetFileName(filepath.Base(w.config.OutputFile))
+	}
+	if w.config.OutputFile != "" && !mobileMedia {
 		if defaultDir, err := storage.ListerForURI(storage.NewFileURI(filepath.Dir(w.config.OutputFile))); err == nil {
 			saveDialog.SetLocation(defaultDir)
 		}
@@ -1457,6 +1577,18 @@ func (w *RotaenoEditerWindow) selectOutput() {
 }
 
 // ---------------------------------------------------------------- 界面锁定
+
+// setScreenKeepOn 手机端在输出 / 生成预览期间保持屏幕常亮。
+// 屏幕熄灭后 App 会进入后台，Android（尤其国产 ROM）可能直接把进程回收掉，
+// 表现就是“输出一段时间后自己闪退、没有任何 crash 日志”。
+func (w *RotaenoEditerWindow) setScreenKeepOn(on bool) {
+	if !mobileMedia {
+		return
+	}
+	if app := fyne.CurrentApp(); app != nil && app.Driver() != nil {
+		app.Driver().SetDisableScreenBlanking(on)
+	}
+}
 
 // allEditables 返回所有需要在输出期间禁用的控件
 func (w *RotaenoEditerWindow) allEditables() []fyne.Disableable {
@@ -1589,7 +1721,16 @@ func (w *RotaenoEditerWindow) startUpdateLoops() {
 			case <-w.stopChan:
 				return
 			case info := <-w.videoManager.OutputChan:
-				fyne.Do(func() {
+				// 用 DoAndWait：界面没处理完上一帧时，输出进度会因 OutputChan 满了被丢弃，
+				// 不会把每帧的大图片堆进 fyne.Do 的无界队列里把内存撑爆。
+				fyne.DoAndWait(func() {
+					defer func() {
+						if recovered := recover(); recovered != nil {
+							stack := debug.Stack()
+							w.log.Error("output UI panic: %v\n%s", recovered, stack)
+							fmt.Fprintf(os.Stderr, "output UI panic: %v\n%s\n", recovered, stack)
+						}
+					}()
 					if info.Image != nil {
 						w.videoImage.Image = info.Image
 						w.videoImage.Refresh()
@@ -1605,6 +1746,7 @@ func (w *RotaenoEditerWindow) startUpdateLoops() {
 						}
 						return
 					}
+					w.setScreenKeepOn(false)
 					w.unlockEdit()
 					w.buttonOutput.SetText("输出视频")
 					w.buttonOutput.Enable()
@@ -1620,8 +1762,87 @@ func (w *RotaenoEditerWindow) startUpdateLoops() {
 					if info.Output != "" {
 						w.config.OutputFile = info.Output
 					}
+					if w.pendingWriter != nil {
+						// 手机端：把临时文件的成片拷进用户选的位置，然后清理临时文件
+						name := w.pendingName
+						actualName := w.pendingActualName
+						uri := w.pendingURI
+						renameNeeded := w.pendingRename
+						copyFailed := false
+						if !info.Aborted && info.Output != "" {
+							if f, err := os.Open(info.Output); err == nil {
+								_, err = io.Copy(w.pendingWriter, f)
+								f.Close()
+								if err != nil {
+									copyFailed = true
+									w.labelOutputStatus.SetText(info.Message + "（写入所选位置失败）")
+								} else {
+									os.Remove(info.Output)
+								}
+							} else {
+								copyFailed = true
+								w.labelOutputStatus.SetText(info.Message + "（写入所选位置失败）")
+							}
+						}
+						w.pendingWriter.Close()
+						w.pendingWriter = nil
+						if !info.Aborted && info.Output != "" && !copyFailed {
+							finalName := name
+							renameFailed := false
+							if renameNeeded && name != "" {
+								if strings.HasPrefix(uri, "content://") {
+									newURI, err := renameContentURI(w.window, uri, name)
+									if err != nil {
+										w.log.Error("rename output failed: %s", err.Error())
+									}
+									// 不管 renameDocument 返回什么，都再查一次当前显示名：
+									// 有的文件管理器其实已经改好了，但返回 null / 抛异常；
+									// 也有文件管理器会自动再加编号，以实际名字为准。
+									checkURI := newURI
+									if checkURI == "" {
+										checkURI = uri
+									}
+									if got, qerr := contentDisplayName(w.window, checkURI); qerr == nil && got != "" {
+										finalName = got
+										if got != name {
+											renameFailed = true
+										}
+									} else if err != nil {
+										renameFailed = true
+									}
+								} else if u, err := storage.ParseURI(uri); err == nil && u.Scheme() == "file" {
+									oldPath := u.Path()
+									newPath := filepath.Join(filepath.Dir(oldPath), name)
+									if err := os.Rename(oldPath, newPath); err != nil {
+										w.log.Error("rename output failed: %s", err.Error())
+										if _, statErr := os.Stat(newPath); statErr == nil {
+											finalName = name // 文件本来就叫这个名字
+										} else {
+											renameFailed = true
+										}
+									} else {
+										finalName = name
+									}
+								} else {
+									renameFailed = true
+								}
+								if renameFailed && actualName != "" {
+									finalName = actualName
+								}
+							}
+							w.config.OutputFile = finalName
+							msg := fmt.Sprintf("输出完成：%s（%d 帧）", finalName, info.Frame)
+							if renameFailed {
+								msg += "（按所选文件名重命名失败）"
+							}
+							w.labelOutputStatus.SetText(msg)
+							w.log.Info("output named: final=%q actual=%q renameFailed=%v", finalName, actualName, renameFailed)
+						}
+						w.pendingName, w.pendingActualName, w.pendingURI, w.pendingRename = "", "", "", false
+					}
 					w.log.Info("output finished: frame=%d total=%d aborted=%v message=%s",
 						info.Frame, info.Total, info.Aborted, info.Message)
+					w.saveConfig()
 				})
 			}
 		}
@@ -1640,7 +1861,7 @@ func (w *RotaenoEditerWindow) selectBackgroundVideo() {
 			return
 		}
 		defer reader.Close()
-		path := reader.URI().Path()
+		path := pickedFilePath(reader)
 		w.config.VideoConfig.BackgroundConfig.VideoPath = path
 		w.labelSelectedBgVideo.SetText(filepath.Base(path))
 		if err := w.videoManager.SetBackgroundVideo(path); err != nil {
@@ -1825,23 +2046,38 @@ func (w *RotaenoEditerWindow) openPreviewDialog() {
 	}, w.window).Show()
 }
 
-// startPreview 从当前所在帧开始生成预览视频：固定覆盖当前文件夹下的 preview.mp4
+// startPreview 从当前所在帧开始生成预览视频：桌面固定覆盖当前文件夹下的 preview.mp4；
+// 手机端的工作目录不可写，放到应用临时目录（Fyne 的 TMPDIR，也就是 cache 目录）里。
 func (w *RotaenoEditerWindow) startPreview(seconds float64) {
-	dir, err := os.Getwd()
-	if err != nil {
-		dialog.ShowError(err, w.window)
-		return
+	var path string
+	if mobileMedia {
+		path = filepath.Join(os.TempDir(), "preview.mp4")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			dialog.ShowError(fmt.Errorf("无法创建预览目录：%s", err.Error()), w.window)
+			return
+		}
+	} else {
+		dir, err := os.Getwd()
+		if err != nil {
+			dialog.ShowError(err, w.window)
+			return
+		}
+		path = filepath.Join(dir, "preview.mp4")
 	}
-	path := filepath.Join(dir, "preview.mp4")
 	startFrame := int(w.sliderFrame.Value)
 	if err := w.videoManager.StartPreview(path, startFrame, seconds); err != nil {
 		dialog.ShowError(fmt.Errorf("无法开始预览：%s", err.Error()), w.window)
 		return
 	}
+	w.setScreenKeepOn(true)
 	w.lockEdit()
 	w.buttonOutput.SetText("中断输出")
 	w.buttonOutput.Enable()
-	w.labelOutputStatus.SetText("正在生成预览…")
+	if mobileMedia {
+		w.labelOutputStatus.SetText("正在生成预览…（请保持本页在前台）")
+	} else {
+		w.labelOutputStatus.SetText("正在生成预览…")
+	}
 	w.progressPreview.SetValue(0)
 	w.progressPreview.Show()
 }
@@ -1849,6 +2085,11 @@ func (w *RotaenoEditerWindow) startPreview(seconds float64) {
 // playPreview 预览生成完以后直接用系统默认播放器打开 preview.mp4。
 // 不再弹自己的播放窗口，也不用 ffplay（因此完整版发布包也不需要再带 ffplay 了）。
 func (w *RotaenoEditerWindow) playPreview(path string) {
+	if mobileMedia {
+		// 手机端没有 start / open 这些命令可调：先提示预览视频存在哪里
+		dialog.ShowInformation("预览已生成", "预览视频保存在：\n"+path, w.window)
+		return
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":

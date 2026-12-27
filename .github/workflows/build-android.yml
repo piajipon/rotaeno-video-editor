@@ -4,7 +4,8 @@ name: 构建 Android 发布包
 # ubuntu-latest 镜像自带 Android SDK（ANDROID_HOME）和默认的 Android NDK（ANDROID_NDK_HOME），
 # 用 Fyne 官方打包工具 fyne package -os android 生成 APK（Fyne 会自己用调试签名把它签好）。
 #
-# 注意：手机版的媒体处理（ffmpeg）还没有移植，这个包目前只能打开界面，见 README 8.6。
+# 手机版的媒体处理走 cgo 调仓库里的 ffmpeg 静态库（mobile/ffmpeg/），见 README 8.6。
+# 静态库只有 arm64（arm64-v8a）一份，所以打包时 -os android/arm64 只出 arm64 的 APK。
 
 on:
   push:
@@ -51,10 +52,25 @@ jobs:
           set -euo pipefail
           mkdir -p mobile/ffmpeg/android
           unzip -o -q mobile/ffmpeg/ffmpeg-android-arm64.zip -d mobile/ffmpeg/android
+          # 从 GitHub Actions 下载的 artifact 外面还会套一层 zip（里面才是 ffmpeg-android-arm64.zip），
+          # 用户直接把这个外层 zip 放进仓库时这里再解一层，两种打包方式都能用。
+          if [ ! -f mobile/ffmpeg/android/ffmpeg-android-arm64.tar.gz ]; then
+            unzip -o -q mobile/ffmpeg/android/ffmpeg-android-arm64.zip -d mobile/ffmpeg/android
+          fi
           tar -xzf mobile/ffmpeg/android/ffmpeg-android-arm64.tar.gz -C mobile/ffmpeg/android
           ls mobile/ffmpeg/android/lib/libav*.a | head -3
+          test -f mobile/ffmpeg/android/lib/libzimg.a || { echo "ffmpeg 静态库里没有 libzimg.a，请换成带 zimg 的 zip" >&2; exit 1; }
           echo "CGO_CFLAGS=-I$PWD/mobile/ffmpeg/android/include" >> "$GITHUB_ENV"
-          echo "CGO_LDFLAGS=-L$PWD/mobile/ffmpeg/android/lib -lavformat -lavcodec -lavfilter -lavutil -lswscale -lswresample -lx264 -lz -lm" >> "$GITHUB_ENV"
+          # -lzimg 是 HDR 还原（zscale）用的；zimg 是 C++ 写的，必须带 C++ 运行时。这里显式用静态的
+          # libc++_static + libc++abi：NDK 的 -lc++ 默认会链接 libc++_shared.so，而 Fyne 打的 APK
+          # 只放主 .so、不会带 libc++_shared.so，运行时会 dlopen 失败并闪退。
+          # libavfilter 里的 pp 滤镜用到 libpostproc（GPL 版 ffmpeg 才会编），所以 Android 要 -lpostproc；
+          # iOS 那份没有 GPL，也没有 libpostproc。
+          # x264 用到了 dlopen(-ldl)。
+          # 静态库顺序按依赖来：libavfilter 会用到 avformat/avcodec/swscale/swresample，所以 avfilter 要排最前；
+          # avformat→avcodec→avutil，swscale/swresample→avutil，postproc→avutil。
+          # -Wl,-z,max-page-size=16384 让 .so 按 16KB 页对齐（Android 15 的 16KB 页设备也能加载）。
+          echo "CGO_LDFLAGS=-L$PWD/mobile/ffmpeg/android/lib -lavfilter -lavformat -lavcodec -lpostproc -lswscale -lswresample -lavutil -lx264 -lzimg -lz -lc++_static -lc++abi -lm -ldl -Wl,-z,max-page-size=16384" >> "$GITHUB_ENV"
 
       - name: 编译 Android 安装包
         id: build
@@ -62,7 +78,7 @@ jobs:
         run: |
           set -o pipefail
           VERSION="$(tr -d '\r\n' < VERSION)"
-          fyne package -os android -name "Rotaeno视频编辑器" -app-id piajipon.rotaeno_editer \
+          fyne package -os android/arm64 -name "Rotaeno视频编辑器" -app-id piajipon.rotaeno_editer \
             -icon icon.png -app-version "$VERSION" -app-build 1
           ls -lh ./*.apk
           mkdir -p build/android

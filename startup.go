@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
@@ -80,6 +81,15 @@ func reportStartupFailure(reason string) {
 func main() {
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			stack := debug.Stack()
+			// 手机端 stderr 会被 Fyne 转到 logcat（tag 是 Fyne），桌面端也能在控制台看到堆栈
+			fmt.Fprintf(os.Stderr, "panic: %v\n%s\n", recovered, stack)
+			// 同时追加到程序自己的日志里，方便拿不到 logcat 时排查
+			logPath := filepath.Join(filepath.Dir(defaultConfigPath()), "rotaeno_editer.log")
+			if f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+				fmt.Fprintf(f, "PANIC %v\n%s\n", recovered, stack)
+				f.Close()
+			}
 			reportStartupFailure(fmt.Sprint(recovered))
 			os.Exit(1)
 		}

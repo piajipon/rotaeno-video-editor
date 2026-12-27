@@ -603,18 +603,21 @@ ffplay 文件，打包时不再复制）。
 `build.ps1` / `build.sh` 复制完会打印 ffmpeg 版本和架构，架构和程序不一致时会警告。
 
 
-### 8.6 手机端（Android / iOS）—— 目前只支持编译 / 打包
+### 8.6 手机端（Android / iOS）
 
 `.github/workflows/build-android.yml` 和 `build-ios.yml` 会在 GitHub Actions 上打手机包
 （推 `master` 自动跑，也能手动 Run workflow）：
 
 | 平台 | 在哪构建 | 产物 |
 | --- | --- | --- |
-| Android | `ubuntu-latest`（镜像自带 Android SDK 和 NDK），`fyne package -os android` | `build/android/RotaenoVideoEditor-Android-v<版本>.apk`（Fyne 会用调试签名签好，可直接侧载） |
+| Android（arm64-v8a） | `ubuntu-latest`（镜像自带 Android SDK 和 NDK），`fyne package -os android/arm64` | `build/android/RotaenoVideoEditor-Android-v<版本>.apk`（Fyne 会用调试签名签好，可直接侧载） |
 | iOS（arm64） | `macos-latest`（自带 Xcode），`GOOS=ios GOARCH=arm64` 交叉编译后手工组 `.app` | `build/RotaenoVideoEditor-iOS-arm64-v<版本>-unsigned.zip`：**未签名**，装真机 / 上架要 Apple 开发者证书再签（`fyne package -os ios` 本身就要证书） |
 
-Android 用 `fyne.io/tools@v1.7.5` 的 `fyne` 工具打包；iOS 的编译环境变量照 Fyne 打包工具的做法：
-`CC` 用 `xcrun --sdk iphoneos --find clang`，`CGO_CFLAGS` 带 `-isysroot <iphoneos sdk> -miphoneos-version-min=14.0 -arch arm64`。
+Android 用 `fyne.io/tools@v1.7.5` 的 `fyne` 工具打包；Fyne 依赖用 `v2.6.2`（v2.6.1 在 Android 上输入框按退格会一次删两个字符，v2.6.2 已修）。仓库里的手机端 ffmpeg 静态库只有 arm64 一份，
+所以只打成 `android/arm64`（不再带 armeabi-v7a 等其它 ABI）。iOS 的编译环境变量照 Fyne 打包工具的做法：
+`CC` 用 `xcrun --sdk iphoneos --find clang`，`CGO_CFLAGS` / `CGO_LDFLAGS` 是在「解出 iOS 版 ffmpeg 静态库」
+写进去的 `-I…/include`、`-L…/lib -lav…` 后面**追加** `-isysroot <iphoneos sdk> -miphoneos-version-min=14.0 -arch arm64`
+（直接赋值会把 include / 链接参数覆盖掉）。
 `Info.plist` 是 workflow 里按 Fyne 的模板简化后写的（去掉了需要 storyboard 的 `UILaunchStoryboardName`，改用 `UILaunchScreen`）。
 
 代码上为手机做的适配：
@@ -625,19 +628,55 @@ Android 用 `fyne.io/tools@v1.7.5` 的 `fyne` 工具打包；iOS 的编译环境
   不改会和 `platform_mobile.go` 重复定义；`platform_other.go` 也排除 `android` / `ios`。
 * `defaultConfigPath()`：Android 用 Fyne 的 Android 驱动设好的 `FILESDIR`（应用私有文件目录，
   Android 上拿不到可用的 HOME）；iOS 走 `os.UserConfigDir()`（就是 `~/Library/Application Support`）。
-* `checkTools()`：手机上直接返回一句「手机版目前只支持编译和打包，视频处理（ffmpeg）还没有移植过来」。
+* `checkTools()`：手机端不再检查 ffmpeg / ffprobe 可执行文件（它们根本不存在），直接返回成功。
 
-> **手机端 ffmpeg 静态库**：已经交叉编译好了，两个 zip 放在仓库的 `mobile/ffmpeg/` 下
-> （`ffmpeg-android-arm64.zip` / `ffmpeg-ios-arm64.zip`，里面是 `include/` + `lib/*.a` 的 tar.gz）。
-> 来源：ffmpeg 7.1 源码（<https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz>）+ x264（Android，libx264 软编码）
-> 用 NDK / Xcode 在 GitHub Actions 上编出来的；iOS 那份用系统的 `h264_videotoolbox` 硬件编码器、不带 x264。
-> Android / iOS 的构建 workflow 会先把它们解到 `mobile/ffmpeg/android|ios/` 再设 `CGO_CFLAGS` / `CGO_LDFLAGS`。
-> 当初编库用的 `build-ffmpeg-libs.yml` 已经删掉（不再需要每次重编）。
+手机端的媒体处理由 `mobile_media.go`（`//go:build android || ios`）用 cgo 在进程内调静态库完成，
+桌面的 `os/exec` 调 ffmpeg / ffprobe 的代码保留不动（入口处按 `mobileMedia` 分流）：
+
+* **探测 / 时间戳**：`r_probe` 读宽高、帧率、`nb_frames`、时长、显示的旋转矩阵、HDR 传输函数和 MaxCLL；
+  `r_packet_times` 读 packet 的 pts 和 `AV_PKT_FLAG_DISCARD`（对应桌面的「D 帧」）；数量对不上时
+  `r_frame_times` 逐帧解码兜底。
+* **解码取帧**：`RReader` 用 `avformat` + `avcodec` + `swscale` 解码成 RGBA，`av_seek_frame(BACKWARD)` 后
+  丢掉目标时间之前的帧（对应 `-ss`）；HDR 还原走 libavfilter 的 `zscale` + `tonemap` 滤镜图。
+  旋转（显示矩阵 + 手动旋转）由 `rotateRGBA` 在 Go 里做；读角度时取四角 10×10 色块拼成 20×20 交给
+  `getDegreeFromBuffer`，和桌面版滤镜的语义一致。
+* **音频**：`r_decode_audio` 用 `swresample` 解成 44.1kHz s16le（可视化用单声道，混音用立体声）；
+  桌面 `buildOutputAudio` 的 `atrim` / `adelay` / `volume` / `amix` 改成 Go 里按采样对齐、缩放、相加，
+  写出 WAV 再喂给编码器。
+* **编码**：`REncoder` → MP4。Android 用 `libx264`（preset medium、crf 20），iOS 用系统的
+  `h264_videotoolbox`（硬编）；`max_b_frames=0`、gop 250、`movflags=+faststart`、
+  `video_track_timescale=90000`；音频轨 AAC（1024 采样一帧）随视频帧交错写入；变帧率的 stts 仍由
+  `mp4time.go` 在编码完成后改写。
+* **文件选择 / 保存**：Android 的选择器返回 `content://` 时，`pickedFilePath` 先把内容拷到临时文件；
+  保存时先输出到临时文件，完成后通过 Fyne 的写入流写回（`pendingWriter`）。手机端「预览」没有
+  `open` / `start` 可调，只弹窗显示生成的预览文件路径；预览文件在手机端写到应用临时目录（不写工作目录）。
+  手机端输出前会先用程序自己的对话框确认最终文件名，保存后如果系统文件管理器把文件起成了别的名字，
+  会用 Android 的 `DocumentsContract.renameDocument` 改回用户填写的名字（缺 `.mp4` 也会自动补上），
+  改完后再查一次实际显示名，避免文件已经正确却误报失败；
+  配置在每次参数改动后立即保存，不依赖应用关闭回调（手机端被划掉进程时也能保留）。
+
+> **手机端 ffmpeg 静态库**：两个 zip 放在仓库的 `mobile/ffmpeg/` 下
+> （`ffmpeg-android-arm64.zip` / `ffmpeg-ios-arm64.zip`，里面是含 `include/` + `lib/*.a` 的 tar.gz）。
+> 仓库里现在的 zip 已含 zimg：解出来有 `lib/libzimg.a` 和 `include/zimg.h`，Android / iOS workflow 会检查它。
+> 从 GitHub Actions 下载 artifact 时最外层还会再套一个 zip，解一层后拿到的 `ffmpeg-*-arm64.zip` 才是要放进
+> `mobile/ffmpeg/` 的文件（构建脚本也兼容把外层 zip 直接放进去）。
+> 来源：ffmpeg 7.1 源码（<https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz>）、
+> x264（Android，libx264 软编码，<https://code.videolan.org/videolan/x264.git>）、
+> zimg（HDR 还原的 zscale 依赖，<https://github.com/sekrit-twc/zimg.git>，要带 graphengine 子模块），
+> 在 GitHub Actions 上用 NDK / Xcode 编出来；iOS 那份用系统的 `h264_videotoolbox` 硬件编码器、不带 x264，
+> 并且 `--disable-avdevice --disable-audiotoolbox --disable-metal`（少链系统框架）。
+> Android / iOS 的构建 workflow 会先把它们解到 `mobile/ffmpeg/android|ios/` 再设 `CGO_CFLAGS` / `CGO_LDFLAGS`
+> （Android 带 `-lpostproc -lzimg -lz -lm -ldl -lc++_static -lc++abi`（C++ 运行时静态链接，APK 不需要 libc++_shared.so）和
+> `-Wl,-z,max-page-size=16384`；iOS 带 `-lzimg -lz -lbz2 -liconv -lc++` 和 VideoToolbox /
+> CoreMedia / CoreVideo / CoreFoundation / AudioToolbox 框架）。
 >
-> **重要限制：手机版现在只能把界面打出来，还不能真的处理视频。**
-> 全项目的媒体处理都是 `os/exec` 调 ffmpeg / ffprobe 命令行：iOS 不允许起子进程，
-> Android 也没有这样的可执行文件可带。要真正能用，得按「进程内调用 libav*（自己交叉编译
-> ffmpeg 静态库）＋ cgo 封装」的路子重写媒体层（见 7.7 / 上一轮分析），这一步还没做。
+> 静态库已经编好并随仓库提供，Android / iOS 构建直接解压使用，**不再有单独的编库流水线**；
+> 以后要换库，直接把新的同名 zip 放到 `mobile/ffmpeg/` 即可。
+>
+> **已知限制**：iOS 包仍未签名（装真机 / 上架要 Apple 开发者账号再签）；手机端预览只弹路径；
+> 手机端导出是普通的前台任务，**导出期间要保持 App 在前台**（程序会自动保持屏幕常亮，但切到其它应用后
+> Android 仍可能回收后台进程，表现为没有崩溃日志的“闪退”）；手机端音频混音、HDR 效果、编码参数还没有
+> 在真机上充分实测；Linux 桌面仍走 ffmpeg 命令行。
 
 ---
 

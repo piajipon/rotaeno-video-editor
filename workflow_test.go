@@ -237,7 +237,8 @@ func TestGitHubAndroidWorkflowYAML(t *testing.T) {
 	if !hasUpload {
 		t.Fatal("没有上传产物的步骤")
 	}
-	for _, want := range []string{"fyne package -os android", "app-id", "ANDROID_NDK_HOME"} {
+	// 静态库只有 arm64 一份，所以只打 android/arm64；LDFLAGS 里要带 zimg 和 C++ 运行时
+	for _, want := range []string{"fyne package -os android/arm64", "app-id", "ANDROID_NDK_HOME", "-lzimg", "-lpostproc", "-lc++_static", "-lc++abi", "max-page-size=16384", "-lavfilter -lavformat -lavcodec", "libzimg.a", "ffmpeg-android-arm64.tar.gz"} {
 		if !contains(allScript, want) {
 			t.Fatalf("Android workflow 的脚本里缺少 %q", want)
 		}
@@ -291,7 +292,7 @@ func TestGitHubIOSWorkflowYAML(t *testing.T) {
 	if !hasUpload {
 		t.Fatal("没有上传产物的步骤")
 	}
-	for _, want := range []string{"GOOS=ios", "GOARCH=arm64", "CGO_ENABLED=1", "xcrun --sdk iphoneos", "go build", "Info.plist", "ditto -c -k"} {
+	for _, want := range []string{"GOOS=ios", "GOARCH=arm64", "CGO_ENABLED=1", "xcrun --sdk iphoneos", "go build", "Info.plist", "ditto -c -k", "-lzimg", "-lbz2", "-lc++", "-framework VideoToolbox", "-lavfilter -lavformat -lavcodec", "libzimg.a", "ffmpeg-ios-arm64.tar.gz", `export CGO_CFLAGS="$CGO_CFLAGS`, `export CGO_LDFLAGS="$CGO_LDFLAGS`} {
 		if !contains(allScript, want) {
 			t.Fatalf("iOS workflow 的脚本里缺少 %q", want)
 		}

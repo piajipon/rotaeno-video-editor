@@ -1,3 +1,21 @@
+v3.0.0
+手机端（Android / iOS）完整视频处理：用 cgo 在进程内调 ffmpeg 静态库，探测 / 四角角度 / 音频解码 / 取帧 / 顺序解码 / 编码输出 / 混合音频都已移植，桌面端命令行实现保持不变
+手机端增加 HDR 还原（zscale + tonemap）：zimg 已编进随仓库的 Android / iOS ffmpeg 静态库，不再保留单独的编库流水线
+修手机端 HDR 峰值取母版 max_luminance 时多乘了 10000 的问题；Android / iOS 解压静态库兼容 GitHub artifact 外面多包的一层 zip，并检查 libzimg.a
+修 iOS 链接缺 bzip2（-lbz2）导致 Undefined symbols _BZ2_bzDecompress 的问题
+修 Android 打开闪退：C++ 运行时改用静态 libc++_static / libc++abi（避免依赖 APK 里没有的 libc++_shared.so），并让 .so 按 16KB 页对齐
+修 Android 打开闪退：libavfilter 的 pp 滤镜需要 libpostproc，Android 链接补上 -lpostproc（iOS 无 GPL 版库，不需要）
+调整 Android / iOS 静态库的链接顺序（libavfilter 排最前），避免 libavfilter→avformat/avcodec 的符号在运行时解析不到
+修导出音频时崩溃：r_decode_audio 的缓冲容量把「每声道样本数」和「交错后的 int16 元素数」混在一起算，长音频会越界写；现在按 (n+want)*channels 扩容，并在解码结束后把重采样器里的残留样本冲出来
+修导出视频时崩溃：音轨之前是在 avformat_write_header 之后才加进容器的，MP4 muxer 没给这条流挂私有数据，写音频包时 mov_write_packet 空指针；现在把 AAC 音轨的创建提前到写头部之前
+输出期间手机端自动保持屏幕常亮，提示保持本页在前台；输出进度改用 fyne.DoAndWait 限流，避免界面落后时把每帧大图堆进无界队列；输出协程 / 主线程 panic 会把堆栈写进日志和 logcat，并每 120 帧记录一次内存；支持后台被系统回收导致的“无 crash 日志闪退”排查
+手机端预览文件改存应用临时目录（原来写当前工作目录，Android 上 avio_open 失败）；手机端保存时文件名没有 .mp4 会用 DocumentsContract 自动补上；输出完成提示显示用户实际选中的文件名；配置改为每次改动立即保存，Android 上划掉进程也能保留设置
+手机端输出前先用程序自己的对话框确认最终文件名（部分 Android 文件管理器会忽略系统保存框里改的名字，自己生成 9.mp4 / 10.mp4 这种名字），输出完成后用 DocumentsContract 把文档改回用户填写的名字
+修手机端“实际文件名正确却提示重命名失败”：重命名后用 ContentResolver 再查一次文档显示名，只有实际名字仍不是所选名字时才提示失败
+升级 Fyne v2.6.1 → v2.6.2：修 Android 输入框按一次退格删掉两个字符的问题（Fyne #2774）
+Android 只打 arm64（静态库只有 arm64 一份）；修了 iOS 编译时 CGO_CFLAGS / CGO_LDFLAGS 覆盖掉 ffmpeg include / 链接参数的问题
+手机端文件选择 / 保存适配 content:// URI；预览只提示文件路径
+
 v2.0.0
 新增 Android / iOS 的编译打包（GitHub Actions：build-android.yml / build-ios.yml），Windows / macOS 打包不变
 手机版目前只能编译并看到界面，视频处理（ffmpeg）尚未移植

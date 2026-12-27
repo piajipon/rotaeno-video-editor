@@ -31,6 +31,9 @@ type backgroundVideo struct {
 // probePacketTimes 读容器里所有“会显示”的 packet 的 pts（跳过被 edit list 标成不显示的那些）。
 // 返回时间（已排序）、被跳过的包数，以及数量是否对得上；对不上时 ok=false，由调用方决定怎么兜底。
 func probePacketTimes(path string, nbFrames int) (times []float64, discarded int, ok bool) {
+	if mobileMedia {
+		return mobileProbePacketTimes(path, nbFrames)
+	}
 	cmd := exec.Command(
 		ffprobePath(),
 		"-v", "error",
@@ -70,6 +73,9 @@ func probePacketTimes(path string, nbFrames int) (times []float64, discarded int
 
 // readOnlyTimes 读取一个视频每一帧的显示时间：先走 packet（快），对不上再逐帧扫（慢但准）。
 func readOnlyTimes(path string, nbFrames int) []float64 {
+	if mobileMedia {
+		return mobileReadOnlyTimes(path, nbFrames)
+	}
 	if times, _, ok := probePacketTimes(path, nbFrames); ok {
 		return times
 	}
@@ -122,6 +128,9 @@ func (b *backgroundVideo) indexAt(t float64) int {
 
 // decodeRawFrameAt 定点解码一个视频在 time（秒）处的原始画面（不做旋转、HDR 还原），对齐向导用
 func decodeRawFrameAt(path string, time float64) (*image.RGBA, error) {
+	if mobileMedia {
+		return mobileDecodeRawFrameAt(path, time)
+	}
 	micro := int64(time * 1e6)
 	if micro < 0 {
 		micro = 0
@@ -174,12 +183,17 @@ type frameReader struct {
 	height int
 	index  int // 当前 img 是第几帧（0 开始），-1 表示还没读过
 	stderr *bytes.Buffer
+	mob    *mobileFrameReader // 手机端走 cgo，这个非空时下面的 cmd/out 都不用了
 }
 
 // newFrameReader 启动一个顺序解码进程；filter 是附加的解码滤镜（主视频用 HDR 还原 / 旋转）。
 // seekTime > 0 时在输入端加 -ss：从这一刻开始解码，之后读到的第 0 帧就是 seekTime 之后的第一帧。
 // 预览从视频中间开始时，靠它跳过前面的帧——否则要从头把所有帧都解码、读出来，等半天才开始出画面。
-func newFrameReader(path string, width, height int, filter string, seekTime float64) (*frameReader, error) {
+func newFrameReader(path string, width, height int, filter string, seekTime float64, rotate int) (*frameReader, error) {
+	if mobileMedia {
+		// 手机端：rotate 是显示矩阵自动旋转 + 手动旋转合起来要顺时针转的角度
+		return mobileNewFrameReader(path, width, height, filter, seekTime, rotate)
+	}
 	args := []string{"-v", "error"}
 	if seekTime > 0 {
 		// 时间向下截断到微秒（和 GetImageByFrame 一样），避免四舍五入后刚好越过要取的那一帧
@@ -225,6 +239,9 @@ func newFrameReader(path string, width, height int, filter string, seekTime floa
 
 // frame 取到第 index 帧并返回它；读完了或者解码出错返回 nil
 func (r *frameReader) frame(index int) *image.RGBA {
+	if r.mob != nil {
+		return r.mob.frame(index)
+	}
 	for r.index < index {
 		if _, err := io.ReadFull(r.out, r.buf); err != nil {
 			return nil
@@ -236,6 +253,10 @@ func (r *frameReader) frame(index int) *image.RGBA {
 
 // close 结束解码进程
 func (r *frameReader) close() {
+	if r.mob != nil {
+		r.mob.close()
+		return
+	}
 	if r.cmd != nil && r.cmd.Process != nil {
 		r.cmd.Process.Kill()
 	}

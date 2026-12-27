@@ -332,11 +332,12 @@ func ffprobePath() string {
 // 这两个外部程序是程序能正常工作的前提，缺失时要在界面上给出明确提示，
 // 而不是让用户对着一片黑色的预览框发呆。
 func checkTools() ([]string, error) {
-	// 手机版目前只完成了编译 / 打包：媒体处理还是桌面那套“调用外部 ffmpeg 程序”的写法，
-	// 而 iOS 不允许启动子进程、Android 上也没有这样的可执行文件可调。
-	// 这里先给一句明确的提示，而不是报一个让人摸不着头脑的“无法运行 ffmpeg”。
-	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
-		return nil, errors.New("手机版目前只支持编译和打包，视频处理（ffmpeg）还没有移植过来")
+	if mobileMedia {
+		// 手机端走 cgo 调 libav 静态库（没有命令行，也没有滤镜探测这一说）。
+		// 静态库带 zimg（zscale+tonemap），HDR 还原在手机的滤镜图里做；
+		// 万一拿到的是没带 zimg 的旧库，建滤镜图会失败并自动退回不转换。
+		ffmpegSupportsHDR = true
+		return []string{"ffmpeg | libav static (mobile, HDR zscale+tonemap)"}, nil
 	}
 	versions := make([]string, 0, 2)
 	for _, name := range []string{"ffmpeg", "ffprobe"} {
@@ -390,6 +391,9 @@ func (m *RotaenoVideoManager) requestDraw() {
 
 // probeVideo 用 ffprobe 读取视频基础信息
 func probeVideo(path string) (videoMeta, error) {
+	if mobileMedia {
+		return mobileProbeVideo(path)
+	}
 	var meta videoMeta
 	cmd := exec.Command(
 		ffprobePath(),
@@ -634,6 +638,10 @@ func (m *RotaenoVideoManager) addDegreeLocked(degree float64) {
 
 // readDegrees 解析每一帧四个角落的色块，得到该帧的旋转角度
 func (m *RotaenoVideoManager) readDegrees() {
+	if mobileMedia {
+		m.mobileReadDegrees()
+		return
+	}
 	m.log.Debug("enter readDegrees")
 	defer m.log.Debug("exit readDegrees")
 	defer func() {
@@ -791,6 +799,10 @@ func (m *RotaenoVideoManager) readPacketTimestamps() bool {
 // readFrameTimestamps 逐帧读取 pts_time（最准确但很慢，需要逐帧解码），
 // 边读边追加，这样界面上的进度可以跟着往前走。
 func (m *RotaenoVideoManager) readFrameTimestamps() {
+	if mobileMedia {
+		m.mobileReadFrameTimestamps()
+		return
+	}
 	start := time.Now()
 	cmd := exec.Command(
 		ffprobePath(),
@@ -986,6 +998,9 @@ func (m *RotaenoVideoManager) statusLoop() {
 // GetImageByFrame 随机读取指定帧（帧号从 1 开始）的原视频画面。
 // 预览时用户可能拖到任意位置，所以这里只能单独起一个 ffmpeg 进程做定点解码。
 func (m *RotaenoVideoManager) GetImageByFrame(frame int) (*image.RGBA, error) {
+	if mobileMedia {
+		return mobileGetImageByFrame(m, frame)
+	}
 	m.mutex.Lock()
 	if frame < 1 || frame > len(m.times) {
 		m.mutex.Unlock()

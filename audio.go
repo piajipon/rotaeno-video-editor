@@ -97,6 +97,9 @@ func (m *RotaenoVideoManager) readAudio() {
 // decodeAudioSamples 把整段音轨解码成单声道 16bit PCM。
 // 失败或被中断时返回 nil。
 func (m *RotaenoVideoManager) decodeAudioSamples() []int16 {
+	if mobileMedia {
+		return mobileDecodeAudioSamples(m)
+	}
 	start := time.Now()
 	cmd := exec.Command(
 		ffmpegPath(),

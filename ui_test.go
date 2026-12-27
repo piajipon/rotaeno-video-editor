@@ -60,6 +60,27 @@ func TestCapturePanels(t *testing.T) {
 	}
 }
 
+// TestApplyConfigAutoSave 手机端关闭窗口 / 划掉进程时不一定触发 OnClosed，
+// 所以参数一改就立刻落盘。这里验证 applyConfig 确实把配置写进了 config.json。
+func TestApplyConfigAutoSave(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	path := filepath.Join(testOutDir(), "auto_save.json")
+	os.Remove(path)
+	w := new(RotaenoEditerWindow)
+	w.setup(a, path)
+	defer func() {
+		w.videoManager.Stop()
+		close(w.stopChan)
+	}()
+
+	w.config.VideoConfig.GlobalConfig.Width = 1280
+	w.applyConfig()
+	if got := loadEditerConfig(path).VideoConfig.GlobalConfig.Width; got != 1280 {
+		t.Fatalf("applyConfig 后配置应该已经自动保存，读回来宽度是 %d", got)
+	}
+}
+
 // TestOldConfigMigration 老版本的 config.json 结构完全不同，
 // 读取后应该保留文件路径等基础信息，并把视频配置整体换成新的默认值。
 func TestOldConfigMigration(t *testing.T) {

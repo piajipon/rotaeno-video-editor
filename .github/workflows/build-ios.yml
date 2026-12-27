@@ -36,10 +36,20 @@ jobs:
           set -euo pipefail
           mkdir -p mobile/ffmpeg/ios
           unzip -o -q mobile/ffmpeg/ffmpeg-ios-arm64.zip -d mobile/ffmpeg/ios
+          # GitHub 下载的 artifact 外面还会套一层 zip，兼容直接放外层 zip 的情况
+          if [ ! -f mobile/ffmpeg/ios/ffmpeg-ios-arm64.tar.gz ]; then
+            unzip -o -q mobile/ffmpeg/ios/ffmpeg-ios-arm64.zip -d mobile/ffmpeg/ios
+          fi
           tar -xzf mobile/ffmpeg/ios/ffmpeg-ios-arm64.tar.gz -C mobile/ffmpeg/ios
           ls mobile/ffmpeg/ios/lib/libav*.a | head -3
+          test -f mobile/ffmpeg/ios/lib/libzimg.a || { echo "ffmpeg 静态库里没有 libzimg.a，请换成带 zimg 的 zip" >&2; exit 1; }
           echo "CGO_CFLAGS=-I$PWD/mobile/ffmpeg/ios/include" >> "$GITHUB_ENV"
-          echo "CGO_LDFLAGS=-L$PWD/mobile/ffmpeg/ios/lib -lavformat -lavcodec -lavfilter -lavutil -lswscale -lswresample -lz -lm -liconv" >> "$GITHUB_ENV"
+          # -lzimg 是 HDR 还原（zscale）用的；zimg 是 C++；iOS 的 ffmpeg 用了 VideoToolbox / AudioToolbox 等系统框架
+          # 静态库顺序按依赖来：avfilter→avformat→avcodec→swscale/swresample→avutil→外部库
+          # （libavfilter 里的 movie/amovie 等滤镜会用到 avformat/avcodec，所以 avfilter 排最前；iOS 没有 GPL 版 libpostproc）
+          # -lbz2：iOS 编出来的 libavformat 开了 bzip2（matroskadec 解压缩用），不链接会报
+          #   Undefined symbols: _BZ2_bzDecompress / _BZ2_bzDecompressInit / _BZ2_bzDecompressEnd
+          echo "CGO_LDFLAGS=-L$PWD/mobile/ffmpeg/ios/lib -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lzimg -lz -lbz2 -liconv -lc++ -lm -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -framework AudioToolbox" >> "$GITHUB_ENV"
 
       - name: 编译 iOS 可执行文件并组装 .app（未签名）
         id: build
@@ -54,9 +64,11 @@ jobs:
           CLANG="$(xcrun --sdk iphoneos --find clang)"
           export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
           export CC="$CLANG" CXX="${CLANG}++"
-          export CGO_CFLAGS="-isysroot $SDK -miphoneos-version-min=14.0 -arch arm64"
+          # 注意是追加：GITHUB_ENV 里已经有上面那步写进去的 -I.../include 和 -L.../lib -lav... 等，
+          # 直接赋值会把它们覆盖掉（症状就是 'libavformat/avformat.h' file not found 或链接找不到库）。
+          export CGO_CFLAGS="$CGO_CFLAGS -isysroot $SDK -miphoneos-version-min=14.0 -arch arm64"
           export CGO_CXXFLAGS="$CGO_CFLAGS"
-          export CGO_LDFLAGS="$CGO_CFLAGS"
+          export CGO_LDFLAGS="$CGO_LDFLAGS -isysroot $SDK -miphoneos-version-min=14.0 -arch arm64"
           go build -trimpath -ldflags '-s -w' -o "$APP/main" .
           cat > "$APP/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
